@@ -55,6 +55,24 @@ func TestAmendInvitation(t *testing.T) {
 	}
 }
 
+func admitLocal(t *testing.T, ctx context.Context, admin, dir, name, assignment string) []byte {
+	t.Helper()
+	key, err := Key(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	socket, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer socket.Close()
+	data, err := Admit(ctx, admin, name, key, socket.LocalAddr().String(), assignment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
 func TestAssignmentSurvivesAnOfflineOwner(t *testing.T) {
 	if _, err := exec.LookPath("post"); err != nil {
 		t.Skip("put post on PATH")
@@ -65,25 +83,8 @@ func TestAssignmentSurvivesAnOfflineOwner(t *testing.T) {
 	if _, err := Key(ctx, admin); err != nil {
 		t.Fatal(err)
 	}
-	add := func(dir, name, assignment string) []byte {
-		t.Helper()
-		key, err := Key(ctx, dir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		socket, err := net.ListenPacket("udp4", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer socket.Close()
-		data, err := Admit(ctx, admin, name, key, socket.LocalAddr().String(), assignment)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return data
-	}
-	add(member, "a", "first")
-	invite := add(t.TempDir(), "b", "reserved")
+	admitLocal(t, ctx, admin, member, "a", "first")
+	invite := admitLocal(t, ctx, admin, t.TempDir(), "b", "reserved")
 	write := func(data []byte) {
 		t.Helper()
 		if err := os.WriteFile(filepath.Join(member, "invite"), data, 0600); err != nil {
@@ -140,5 +141,76 @@ func TestAssignmentSurvivesAnOfflineOwner(t *testing.T) {
 	remaining, _, err := node.Assignments(ctx, revision)
 	if err != nil || len(remaining) != 1 || remaining["a"] != "first" {
 		t.Fatal(remaining, err)
+	}
+}
+
+// An offline machine can recover the operator's directory through a survivor.
+// The survivor has no operator key and cannot edit the assignment itself.
+func TestRemovalThroughSurvivor(t *testing.T) {
+	if _, err := exec.LookPath("post"); err != nil {
+		t.Skip("put post on PATH")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	admin := t.TempDir()
+	if _, err := Key(ctx, admin); err != nil {
+		t.Fatal(err)
+	}
+	dirs := map[string]string{}
+	var original []byte
+	for _, name := range []string{"entry", "survivor", "late", "gone"} {
+		dirs[name] = t.TempDir()
+		original = admitLocal(t, ctx, admin, dirs[name], name, name)
+	}
+	boot := func(name string) (*Session, *Node) {
+		t.Helper()
+		dir := dirs[name]
+		if err := os.WriteFile(filepath.Join(dir, "invite"), original, 0600); err != nil {
+			t.Fatal(err)
+		}
+		child, err := start(ctx, "serve", dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return child, Open(filepath.Join(dir, "node.sock"))
+	}
+	entry, _ := boot("entry")
+	survivor, b := boot("survivor")
+	defer survivor.Close()
+	_, before, err := b.Assignments(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Remove(ctx, dirs["survivor"], "gone"); err == nil {
+		t.Fatal("machine could sign an administrative change")
+	}
+	decision, err := Remove(ctx, admin, "gone")
+	if err != nil {
+		t.Fatal(err)
+	}
+	visit, err := Visit(ctx, admin, "entry")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := visit.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := b.Assignments(ctx, before); err != nil {
+		t.Fatal(err)
+	}
+	if err := entry.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// The operator and the only entry it visited are gone. Start from the
+	// previous signed directory, with no route to a newer copy except b.
+	late, c := boot("late")
+	defer late.Close()
+	members, _, err := c.Assignments(ctx, before)
+	if err != nil || len(members) != 3 || members["late"] != "late" || members["gone"] != "" {
+		t.Fatal(members, err)
+	}
+	actual, err := os.ReadFile(filepath.Join(dirs["late"], "invite"))
+	if err != nil || !bytes.Equal(bytes.TrimSpace(decision), actual) {
+		t.Fatalf("survivor did not forward the original signed bytes: %v", err)
 	}
 }
