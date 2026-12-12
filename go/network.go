@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-
 	"os/exec"
 )
 
@@ -24,8 +23,9 @@ func Key(ctx context.Context, dir string) (string, error) {
 }
 
 // Admit signs the new directory and returns a public invitation for the machine.
-func Admit(ctx context.Context, dir, name, key, addr string) ([]byte, error) {
-	return post(ctx, "admit", dir, name, key, addr, "machine")
+// An optional public assignment is signed by the operator and travels with membership.
+func Admit(ctx context.Context, dir, name, key, addr string, assignment ...string) ([]byte, error) {
+	return post(ctx, append([]string{"admit", dir, name, key, addr, "machine"}, assignment...)...)
 }
 
 // Remove signs a replacement directory. Visit a survivor to distribute it.

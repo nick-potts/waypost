@@ -13,6 +13,9 @@ use waypost::Node;
 enum Request {
     Identity,
     Rtts,
+    Assignments {
+        after: u64,
+    },
     Changes {
         name: String,
         known: std::collections::BTreeMap<String, u64>,
@@ -50,6 +53,10 @@ async fn answer(n: Node, line: &[u8]) -> Result<Value> {
                 .map(|(name, d)| (name, d.as_nanos()))
                 .collect::<std::collections::BTreeMap<_, _>>()
         ),
+        Assignments { after } => {
+            let (revision, members) = n.assignments(after).await?;
+            json!({"revision":revision, "members":members})
+        }
         Identity => json!(n.name()),
         Directory { previous } => json!(n.directory(previous).await),
         Peers { previous } => json!(n.peers(previous).await),

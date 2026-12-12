@@ -49,7 +49,7 @@ async fn main() -> Result<()> {
             }
         }
         "key" => println!("{}", direct::key(dir)?),
-        "admit" if args.len() == 6 => {
+        "admit" if (6..=7).contains(&args.len()) => {
             println!("{}", direct::amend(dir, &args[2], Some(&args[3..]))?)
         }
         "remove" if args.len() == 3 => println!("{}", direct::amend(dir, &args[2], None)?),

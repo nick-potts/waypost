@@ -73,6 +73,17 @@ func (n *Node) Peers(ctx context.Context, previous []string) (peers []string, er
 	return
 }
 
+// Assignments returns all admitted machines including self and their public
+// operator-signed data. Pass zero to read now or the last revision to wait.
+func (n *Node) Assignments(ctx context.Context, after uint64) (map[string]string, uint64, error) {
+	var result struct {
+		Revision uint64
+		Members  map[string]string
+	}
+	err := n.call(ctx, request{"op": "assignments", "after": after}, &result)
+	return result.Members, result.Revision, err
+}
+
 // Directory returns admitted machine names other than this machine.
 func (n *Node) Directory(ctx context.Context) (names []string, err error) {
 	err = n.call(ctx, request{"op": "directory"}, &names)

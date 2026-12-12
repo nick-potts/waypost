@@ -193,6 +193,16 @@ impl Node {
         }
         Ok(())
     }
+    /// The operator's assignment for every admitted machine, including self.
+    /// Pass zero to read immediately, or the last revision to wait for a change.
+    pub async fn assignments(&self, after: u64) -> Result<(u64, BTreeMap<String, String>)> {
+        self.0
+            .server
+            .as_ref()
+            .context("application manages members")?
+            .assignments(after)
+            .await
+    }
     pub async fn directory(&self, previous: Option<Vec<String>>) -> Vec<String> {
         let mut rx = self.0.members.subscribe();
         loop {

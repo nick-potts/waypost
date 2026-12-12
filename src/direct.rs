@@ -34,6 +34,8 @@ struct Member {
     key: EndpointId,
     addr: SocketAddr,
     role: Role,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    assignment: String,
 }
 #[derive(Serialize, Deserialize, Clone)]
 struct Directory {
@@ -105,21 +107,33 @@ pub fn key(dir: &Path) -> Result<EndpointId> {
     Ok(secret(dir)?.public())
 }
 pub fn invite(dir: &Path, args: &[String]) -> Result<String> {
-    edit(dir, None, args)
+    edit(dir, None, args, "")
 }
 
 /// Change one entry without asking the application to reconstruct the directory.
 pub fn amend(dir: &Path, name: &str, addition: Option<&[String]>) -> Result<String> {
-    let mut args = Vec::new();
-    if let Some(fields) = addition {
-        ensure!(fields.len() == 3, "expected key address role");
-        args.push(name.into());
-        args.extend_from_slice(fields);
-    }
-    edit(dir, Some(name), &args)
+    let Some(fields) = addition else {
+        return edit(dir, Some(name), &[], "");
+    };
+    ensure!(
+        (3..=4).contains(&fields.len()),
+        "expected key address role [assignment]"
+    );
+    let args = [
+        name.into(),
+        fields[0].clone(),
+        fields[1].clone(),
+        fields[2].clone(),
+    ];
+    edit(
+        dir,
+        Some(name),
+        &args,
+        fields.get(3).map_or("", String::as_str),
+    )
 }
 
-fn edit(dir: &Path, change: Option<&str>, args: &[String]) -> Result<String> {
+fn edit(dir: &Path, change: Option<&str>, args: &[String], assignment: &str) -> Result<String> {
     ensure!(
         args.len().is_multiple_of(4),
         "expected NAME KEY IP:PORT ROLE groups"
@@ -158,6 +172,7 @@ fn edit(dir: &Path, change: Option<&str>, args: &[String]) -> Result<String> {
             key: a[1].parse()?,
             addr: a[2].parse()?,
             role: serde_json::from_value(a[3].clone().into())?,
+            assignment: assignment.into(),
         };
         ensure!(
             members.insert(a[0].clone(), member).is_none(),
@@ -342,6 +357,20 @@ impl Server {
             .filter(|(_, m)| m.role == Role::Machine)
             .map(|(n, m)| (n.clone(), (m.key, m.addr)))
             .collect()
+    }
+
+    pub(crate) async fn assignments(&self, after: u64) -> Result<(u64, BTreeMap<String, String>)> {
+        let mut book = self.book.subscribe();
+        let latest = book.wait_for(|b| b.directory.revision > after).await?;
+        latest.directory.machine(self.id)?;
+        let entries = latest
+            .directory
+            .members
+            .iter()
+            .filter(|(_, m)| m.role == Role::Machine)
+            .map(|(name, m)| (name.clone(), m.assignment.clone()))
+            .collect();
+        Ok((latest.directory.revision, entries))
     }
 
     fn learn(&self, offered: Invite) -> Result<()> {

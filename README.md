@@ -186,3 +186,28 @@ real endpoints. They share the UDP socket, identity and address discovery.
 Each protocol negotiates its own QUIC connection. The application still
 decides which commands a peer can issue. Only an admitted owner can send
 its own observations. Update membership with `set_peers` when it changes.
+
+## When a machine is still offline
+
+An invitation can include a short public value for each machine, such
+as its allocated address range. The operator signs it. A machine can
+publish observations as soon as it starts, but cannot change that
+assignment by publishing a different value. Anyone who receives the
+invitation, including readers, can see it.
+
+```go
+invitation, err := waypost.Admit(ctx, dir, "b", key, addr, "10.0.2.0/24")
+// On an enrolled machine, including one that has never met b:
+members, revision, err := node.Assignments(ctx, 0)
+members, revision, err = node.Assignments(ctx, revision) // wait for another signed directory
+```
+
+```rust
+let (members_revision, members) = node.assignments(0).await?;
+let (_, next) = node.assignments(members_revision).await?;
+```
+
+The result includes this machine and all other admitted machines.
+Use `peers` to see which ones have a live observation connection.
+An embedded application that manages its own membership already owns
+this information. Only a node using a signed directory serves assignments.
