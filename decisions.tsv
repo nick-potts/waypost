@@ -4,3 +4,5 @@ ts	phase	decision	why	evidence	result
 2026-12-12T04:09:42+00:00	shape	Compare sparse with direct links	Full connectivity scales quadratically	lab/initial.jsonl	1000 processes exchanged eight concurrent writes on 2000 links
 2026-12-12T04:15:28+00:00	recovery	Balance dial directions for three to six machines	A passive node waited for the other end to detect a crash	lab/results.jsonl and lab/balanced.jsonl	Three-node restart fell from 4310 to 12 ms at the median
 2026-12-12T04:21:20+00:00	API	One publication operation with optional receipts	One CLI can replace its own unfinished change without taking a lock or presenting a version	lab/network.py and lab/model.py	515 states checked with supersession and restart
+2026-12-12T04:22:53+00:00	scope	Keep administrative provisioning explicit	Observation delivery cannot authorize new members	ARCHITECTURE.md	Static directory and topic grants only
+2026-12-12T04:22:53+00:00	measurement	Count both clients and all shared code	Moving machinery does not remove it	lab/counts.txt	Net 2045 fewer scoped lines versus upstream, 1801 more versus the Go prototype
