@@ -17,6 +17,10 @@ use waypost::{Change, Node};
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase")]
 enum Request {
+    Identity,
+    Peers {
+        previous: Option<Vec<String>>,
+    },
     Publish {
         name: String,
         value: String,
@@ -46,6 +50,8 @@ enum Request {
 async fn answer(n: Node, line: &[u8]) -> Result<Value> {
     use Request::*;
     Ok(match serde_json::from_slice(line)? {
+        Identity => json!(n.name()),
+        Peers { previous } => json!(n.peers(previous).await),
         Publish { name, value } => json!(n.publish(&name, &value)?),
         Snapshot { owner, name } => json!(n.snapshot(&owner, &name)?),
         Next { owner, name, after } => json!(n.next(&owner, &name, after).await?),

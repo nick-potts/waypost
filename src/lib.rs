@@ -121,6 +121,7 @@ struct Inner {
     key: SecretKey,
     state: Mutex<State>,
     changes: watch::Sender<()>,
+    links: watch::Sender<BTreeMap<String, usize>>,
     updates: broadcast::Sender<Arc<Record>>,
 }
 #[derive(Clone)]
@@ -178,6 +179,7 @@ impl Node {
             key,
             state: Mutex::new(State { db, rows }),
             changes: watch::channel(()).0,
+            links: watch::channel(BTreeMap::new()).0,
             updates: broadcast::channel(256).0,
         }));
         node.start().await?;
@@ -185,6 +187,17 @@ impl Node {
     }
     pub fn name(&self) -> &str {
         &self.0.net.name
+    }
+    /// Return the current direct neighbours, waiting if the given list is unchanged.
+    pub async fn peers(&self, previous: Option<Vec<String>>) -> Vec<String> {
+        let mut rx = self.0.links.subscribe();
+        loop {
+            let peers = rx.borrow_and_update().keys().cloned().collect::<Vec<_>>();
+            if previous.as_ref() != Some(&peers) {
+                return peers;
+            }
+            rx.changed().await.expect("self holds the sender");
+        }
     }
     pub fn snapshot(&self, owner: &str, name: &str) -> Result<Option<Change>> {
         ensure!(

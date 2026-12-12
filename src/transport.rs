@@ -76,14 +76,13 @@ async fn read<T: serde::de::DeserializeOwned>(r: &mut RecvStream) -> Result<T> {
 }
 async fn exchange(weak: Weak<Inner>, conn: Connection, dial: bool) -> Result<()> {
     let node = || weak.upgrade().ok_or_else(|| anyhow::anyhow!("closed"));
-    let topics = node()?
+    let (peer, topics) = node()?
         .net
         .members
-        .values()
-        .find(|m| m.key == conn.remote_id())
-        .ok_or_else(|| anyhow::anyhow!("unknown peer"))?
-        .topics
-        .clone();
+        .iter()
+        .find(|(_, m)| m.key == conn.remote_id())
+        .map(|(id, m)| (id.clone(), m.topics.clone()))
+        .ok_or_else(|| anyhow::anyhow!("unknown peer"))?;
     let (mut tx, mut rx) = if dial {
         conn.open_bi().await?
     } else {
@@ -150,5 +149,17 @@ async fn exchange(weak: Weak<Inner>, conn: Connection, dial: bool) -> Result<()>
         #[allow(unreachable_code)]
         Ok::<(), anyhow::Error>(())
     };
-    tokio::select! {r=outgoing=>r,r=incoming=>r}
+    node()?
+        .links
+        .send_modify(|peers| *peers.entry(peer.clone()).or_default() += 1);
+    let result = tokio::select! {r=outgoing=>r,r=incoming=>r};
+    node()?.links.send_modify(|peers| {
+        if let Some(count) = peers.get_mut(&peer) {
+            *count -= 1;
+            if *count == 0 {
+                peers.remove(&peer);
+            }
+        }
+    });
+    result
 }

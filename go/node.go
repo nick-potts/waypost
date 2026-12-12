@@ -72,3 +72,14 @@ func (n *Node) Applied(ctx context.Context, c Change) error {
 func (n *Node) Wait(ctx context.Context, c Change) error {
 	return n.call(ctx, request{"op": "wait", "change": c}, nil)
 }
+
+func (n *Node) Identity(ctx context.Context) (id string, err error) {
+	err = n.call(ctx, request{"op": "identity"}, &id)
+	return
+}
+
+// Peers waits for the direct neighbour set to differ from previous. Pass nil for the initial read.
+func (n *Node) Peers(ctx context.Context, previous []string) (peers []string, err error) {
+	err = n.call(ctx, request{"op": "peers", "previous": previous}, &peers)
+	return
+}
