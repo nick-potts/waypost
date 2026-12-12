@@ -1,7 +1,7 @@
 """Run from the repository root. All addresses are loopback and keys disposable."""
 import json, os, socket, subprocess, tempfile, time
 from pathlib import Path
-from concurrent.futures import ThreadPoolExecutor
+
 
 BIN=os.getenv('WAYPOST','target/debug/waypost')
 
@@ -25,11 +25,13 @@ class Lab:
             if shape=='ring': links=[(i+1)%n]
             if shape=='direct': links=list(range(i))
             if shape=='sparse': links=sorted({(i+1)%n,(i+round(n**0.5))%n}-{i})
-            self.config(i,links)
+            self.config(i,None if shape=="auto" else links)
         for s in sockets: s.close()
 
     def config(self,i,links):
-        (self.root/str(i)/'network.json').write_text(json.dumps(dict(name=str(i),members=self.members,dial=list(map(str,links)),writers={'web':'0'})))
+        cfg=dict(name=str(i),members=self.members,writers={'web':'0'})
+        if links is not None: cfg['dial']=list(map(str,links))
+        (self.root/str(i)/'network.json').write_text(json.dumps(cfg))
 
     def start(self,i):
         p=self.root/str(i)

@@ -11,6 +11,8 @@ def stats(l):
         ticks+=int(fields[13])+int(fields[14])
         rss+=int(fields[23])
     return ticks/os.sysconf('SC_CLK_TCK'),rss*os.sysconf('SC_PAGE_SIZE')/2**20
+def sent():
+    return int(next(line for line in Path('/proc/net/dev').read_text().splitlines() if 'lo:' in line).split()[9])
 def run(n,shape,writers,rounds):
     with Lab(n,shape) as l, cf.ThreadPoolExecutor(min(n,64)) as pool:
         start=clock()
@@ -31,7 +33,7 @@ def run(n,shape,writers,rounds):
         for c in changes: every(c)
         sync=elapsed(start)
         values=[]; reads=[]; waits=[]
-        cpustart=stats(l)[0]
+        cpustart=stats(l)[0]; before=sent()
         for j in range(rounds):
             readers=[str(n//2),str(n-1)]
             start=clock()
@@ -47,6 +49,7 @@ def run(n,shape,writers,rounds):
             assert l.call(n-1,'snapshot',owner='0',name='web')==c
             reads.append(elapsed(start))
         cpu,rss=stats(l)
+        traffic=sent()-before
         l.stop(n-1)
         changed=put(0)
         start=clock()
@@ -54,5 +57,5 @@ def run(n,shape,writers,rounds):
         assert l.call(n-1,'next',timeout=90,owner='0',name='seen',after=changed['version']-1)==changed
         print(json.dumps(dict(n=n,shape=shape,writers=writers,rounds=rounds,join_ms=join,converge_ms=sync,
           observe_ms=statistics.median(values),applied_ms=statistics.median(waits),read_ms=statistics.median(reads),
-          cpu_s=round(cpu-cpustart,3),idle_cpu_s_per_s=round(idle/2,3),rss_mib=round(rss,1),restart_ms=elapsed(start))),flush=True)
+          tx_bytes=traffic,cpu_s=round(cpu-cpustart,3),idle_cpu_s_per_s=round(idle/2,3),rss_mib=round(rss,1),restart_ms=elapsed(start))),flush=True)
 if __name__=='__main__':run(int(sys.argv[1]),sys.argv[2],int(sys.argv[3]),int(sys.argv[4]))

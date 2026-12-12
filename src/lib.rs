@@ -26,6 +26,8 @@ struct Record {
     change: Change,
     receipt: bool,
     signature: Signature,
+    #[serde(skip)]
+    via: Option<EndpointId>,
 }
 type Slot = (String, String, bool);
 impl Record {
@@ -55,11 +57,34 @@ struct Network {
     name: String,
     members: BTreeMap<String, Member>,
     #[serde(default)]
-    dial: Vec<String>,
+    dial: Option<Vec<String>>,
     #[serde(default)]
     writers: BTreeMap<String, String>,
 }
 impl Network {
+    fn neighbours(&self) -> Vec<String> {
+        if let Some(peers) = &self.dial {
+            return peers.clone();
+        }
+        let mut peers = std::collections::BTreeSet::new();
+        for topic in &self.members[&self.name].topics {
+            let ids: Vec<_> = self
+                .members
+                .keys()
+                .filter(|id| self.permits(id, topic))
+                .collect();
+            let index = ids.iter().position(|id| **id == self.name).unwrap();
+            if ids.len() <= 6 {
+                peers.extend(ids[index + 1..].iter().map(|id| (*id).clone()));
+            } else {
+                for step in [1, ids.len().isqrt()] {
+                    peers.insert(ids[(index + step) % ids.len()].clone());
+                }
+            }
+        }
+        peers.into_iter().collect()
+    }
+
     fn permits(&self, who: &str, name: &str) -> bool {
         self.members
             .get(who)
@@ -128,6 +153,7 @@ impl Node {
         ensure!(
             net.dial
                 .iter()
+                .flatten()
                 .all(|m| net.members.contains_key(m) && m != &net.name),
             "invalid neighbour"
         );
@@ -139,7 +165,10 @@ impl Node {
             let mut query = db.prepare("SELECT record FROM current")?;
             for row in query.query_map([], |r| r.get::<_, Vec<u8>>(0))? {
                 let record: Record = serde_json::from_slice(&row?)?;
-                if record.verify(&net).is_ok() {
+                if net.permits(&net.name, &record.change.name)
+                    && net.permits(&record.change.owner, &record.change.name)
+                {
+                    record.verify(&net)?;
                     rows.insert(record.slot(), Arc::new(record));
                 }
             }
@@ -232,6 +261,7 @@ impl Node {
                 change,
                 receipt,
                 signature,
+                via: None,
             },
         )
     }

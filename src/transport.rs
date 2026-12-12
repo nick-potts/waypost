@@ -20,7 +20,7 @@ impl Node {
             .alpns(vec![ALPN.into()])
             .bind()
             .await?;
-        for name in &self.0.net.dial {
+        for name in &self.0.net.neighbours() {
             let m = &self.0.net.members[name];
             let addr = EndpointAddr::new(m.key).with_ip_addr(m.addr);
             let ep = ep.clone();
@@ -39,12 +39,19 @@ impl Node {
         tokio::spawn(async move {
             loop {
                 tokio::select! {
-                changed=stop.changed()=>if changed.is_err(){ep.close().await;return},
-                incoming=ep.accept()=>{
-                let Some(incoming)=incoming else{return};
-                let weak=weak.clone();
-                tokio::spawn(async move{if let Ok(conn)=incoming.await{let _=exchange(weak,conn,false).await;}});
-                }
+                    changed = stop.changed() => if changed.is_err() {
+                        ep.close().await;
+                        return
+                    },
+                    incoming = ep.accept() => {
+                        let Some(incoming) = incoming else { return };
+                        let weak = weak.clone();
+                        tokio::spawn(async move {
+                            if let Ok(conn) = incoming.await {
+                                let _ = exchange(weak, conn, false).await;
+                            }
+                        });
+                    }
                 }
             }
         });
@@ -101,7 +108,13 @@ async fn exchange(weak: Weak<Inner>, conn: Connection, dial: bool) -> Result<()>
         loop {
             let r = match initial.next() {
                 Some(r) => r,
-                None => updates.recv().await?,
+                None => {
+                    let r = updates.recv().await?;
+                    if r.via == Some(conn.remote_id()) {
+                        continue;
+                    }
+                    r
+                }
             };
             if topics.contains(&r.change.name)
                 && known.get(&r.slot()).copied().unwrap_or(0) < r.change.version
@@ -115,7 +128,8 @@ async fn exchange(weak: Weak<Inner>, conn: Connection, dial: bool) -> Result<()>
     };
     let incoming = async {
         loop {
-            let r: Record = read(&mut rx).await?;
+            let mut r: Record = read(&mut rx).await?;
+            r.via = Some(conn.remote_id());
             let n = Node(node()?);
             ensure!(
                 n.0.net.permits(&r.change.owner, &r.change.name) && topics.contains(&r.change.name),
