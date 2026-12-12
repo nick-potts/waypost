@@ -392,6 +392,15 @@ async fn connect(
     )
     .await
     .context("owner dial timed out")??;
+    // The peer can finish its subscription while this dial is in flight.
+    if current(weak)?
+        .live
+        .borrow()
+        .values()
+        .any(|c| c.remote_id() == id)
+    {
+        return Ok(());
+    }
     if let Some(server) = current(weak)?.server.clone() {
         server.refresh(&conn).await?;
     }
