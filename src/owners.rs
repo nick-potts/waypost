@@ -104,9 +104,7 @@ impl Node {
                                 return;
                             }
                             if op == [3] {
-                                if weak.upgrade().is_some_and(|n| peer < n.ep.id()) {
-                                    let _ = sync(&weak, peer, link, tx, rx).await;
-                                }
+                                let _ = sync(&weak, peer, link, tx, rx).await;
                             } else if let Some(s) = server {
                                 let _ = s.handle(op, peer, tx, rx).await;
                             }
@@ -142,21 +140,29 @@ impl Node {
         self.0.updates.send_replace(());
         self.0.local.send_replace(());
         for (name, (id, addr)) in peers {
-            if id < self.0.ep.id() {
-                continue;
-            }
+            let backup = id < self.0.ep.id();
+            let mut live = self.0.live.subscribe();
             let mut changes = self.0.members.subscribe();
             let weak = Arc::downgrade(&self.0);
             let ep = self.0.ep.clone();
             tokio::spawn(async move {
                 let follow = async {
+                    if backup {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
                     loop {
+                        while live.borrow_and_update().contains_key(&name) {
+                            if live.changed().await.is_err() {
+                                return;
+                            }
+                        }
                         if let Err(err) = connect(&weak, &ep, id, addr).await
                             && std::env::var_os("WAYPOST_DEBUG").is_some()
                         {
                             eprintln!("lost observation stream from {name} ({addr}): {err:#}");
                         }
-                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        tokio::time::sleep(Duration::from_millis(if backup { 600 } else { 300 }))
+                            .await;
                     }
                 };
                 tokio::select! {_=changes.changed()=>{},_=follow=>{}}
@@ -332,7 +338,7 @@ async fn send(weak: &Weak<Inner>, mut tx: SendStream, mut after: u64) -> Result<
     let mut updates = current(weak)?.local.subscribe();
     loop {
         let row = {
-            let n = current(&weak)?;
+            let n = current(weak)?;
             let db = n.db.lock().unwrap();
             db.query_row(
                 "SELECT topic,seq,value FROM latest WHERE owner=? AND seq>? ORDER BY seq LIMIT 1",
