@@ -141,6 +141,7 @@ impl Node {
         self.0.local.send_replace(());
         for (name, (id, addr)) in peers {
             let backup = id < self.0.ep.id();
+            let fresh = backup && cursor(&self.0.db.lock().unwrap(), id)? == 0;
             let mut live = self.0.live.subscribe();
             let mut changes = self.0.members.subscribe();
             let weak = Arc::downgrade(&self.0);
@@ -148,7 +149,8 @@ impl Node {
             tokio::spawn(async move {
                 let follow = async {
                     if backup {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        tokio::time::sleep(Duration::from_millis(if fresh { 600 } else { 100 }))
+                            .await;
                     }
                     loop {
                         while live.borrow_and_update().contains_key(&name) {
