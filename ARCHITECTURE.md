@@ -2,8 +2,8 @@
 
 The caller chooses a machine. The machine owns the answer. The only fact
 all participants must agree on eventually is which keys the administrator
-admitted. The direct experiment stores one signed address book and one
-private key per directory. It has no application database.
+admitted. Every visit uses a signed directory and a key. Machines also store
+a SQLite cache of the last observation per owner and topic.
 
 ## What crossed the boundary
 
@@ -17,7 +17,7 @@ The client opens a fresh link on a later call once Iroh notices a closure.
 There is no replay of failed work.
 
 The [Rust implementation](src/direct.rs) uses one ALPN. A stream begins
-with one byte for directory exchange or application traffic. The latter
+with one byte for directory exchange or application traffic, or an owner subscription. The latter
 carries arbitrary bytes under QUIC flow control. A directory request can
 carry a newer signed list. The recipient returns its current list after
 checking membership. A higher revision prevents replay of a removed
@@ -25,15 +25,14 @@ grant. It orders membership edits only. Keep the signing key and latest
 list together. Rolling both back or using two administrative copies breaks
 that assumption.
 
-Each server accepts connections and introduces itself on startup and on
-changes. Each introduction contacts every other machine once. This can
-cost N times N minus one dials at startup. There is one task per incoming
-connection and stream, plus a temporary task per introduction. An offline
-machine learns a newer list on restart or another exchange. Healing a
-silent partition alone does not trigger an exchange. A revocation does
-not retract bytes, terminate an existing stream or instantly reach an
-isolated partition. Addresses are fixed IPv4 in the labs. There is no
-resource admission control, key rotation or secure bootstrap channel.
+One task follows each remote owner. It exchanges directories on
+connection and resumes after the last stored sequence. A separate
+introduction on directory edits reaches connected members even when only
+reader permissions change. Embedded hosts may supply their own membership
+via Node::bind and set_peers. That mode has no directory exchange or
+application listener. Existing streams can outlive revocation. A partition
+delays removal. The experiments assume direct IP reachability. They do
+not establish NAT traversal, key rotation or secure initial key exchange.
 
 [Go](go/dial.go) owns a temporary Rust child during a visit. Closing the
 parent pipe ends the child. The local protocol sends a destination line
@@ -62,12 +61,17 @@ a persistent offline Hub cache or outbound-only reverse dialing.
 Only an owner can say it finished applying a change. Use the actual reply
 from the responsible service. If the reply goes missing, inspect and
 repeat the same idempotent request. A watch is sufficient for an ongoing
-condition. If consumers must act after the command leaves and the owner
-disappears, keep the [signed snapshot experiment](REPLICATION.md). It
-retains a last known value, transitive recovery and offline reads. It also
-requires SQLite, inventory exchange, subscriptions and reconnect tasks.
-The two implementations are separate experiments. They do not share
-a running endpoint.
+condition. Receipt replication and transitive recovery were removed.
+A disconnected reader can see its own cached copy. It cannot supply
+another reader on the owner's behalf. A machine authenticates each
+publisher directly. Persist the key and database together. Losing only
+the database can strand readers ahead of the restored publisher.
+Use fresh names and keys after a loss. A topic is one replaceable value
+up to 4 MiB including framing JSON. Empty values can represent withdrawals.
+Every machine member receives all machine topics. Expose selected views
+to a reader through the read socket.
+
+See [owner measurements](lab/README.md) for costs and scope.
 
 [The direct model](lab/outcomes.py) explores 30 states for one replacement
 and two required readers. Failed delivery and rejected application can
@@ -128,7 +132,7 @@ that overlaps the sample. Counters come from the isolated network's
 /proc/net/dev. The original host sysfs counters undercounted payload,
 so we discarded them. Disk, path changes and actual live link counts
 were not instrumented. The older 100 and 1,000 process results apply
-only to the [replica](lab/README.md).
+only to the earlier replica at 19bcc8c.
 
 To repeat, build commit 6392717 in a separate clone and save its post
 binary. Build 91ef42e in the main clone with cargo build --locked --bin post.

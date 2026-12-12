@@ -1,1 +1,0 @@
-{"n": 3, "shape": "line", "writers": 3, "rounds": 10, "join_ms": 122.45, "converge_ms": 48.923, "observe_ms": 45.651, "applied_ms": 92.572, "read_ms": 0.2955, "cpu_s": 0.06, "idle_cpu_s_per_s": 0.0, "rss_mib": 45.6, "restart_ms": 96.573}

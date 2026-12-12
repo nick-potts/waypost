@@ -150,3 +150,10 @@ newer, err := node.Next(ctx, "b", "inventory", first.Version)
 Use the ordinary application stream for commands requiring a reply.
 Removing a member makes its cached observations inaccessible. A new
 key with the same name starts a new history. Restart the watch at zero.
+
+The directory and changes feed list other machines. Read your own value
+with snapshot. A successful dial can still end in EOF before the first
+reply, including after revocation. Treat only a complete response as
+confirmation. To edit one member, use `post admit DIR NAME KEY IP:PORT
+machine` or `post remove DIR NAME`, then visit a remaining member. The Go
+SDK provides Key, Admit, Share, Remove and Serve for this lifecycle.
