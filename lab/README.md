@@ -86,3 +86,18 @@ the writer test above. For the last two command series use direct.py
 with the size loop limited to ten, argument 5 and the compare.sh netem
 settings with delay 125 ms on loopback. compare.sh uses the checkout's
 current code as its second variant. Use 26a43e0 for the older feed.
+
+## If a peer already connected while we were dialing
+
+At 96007e6 the outgoing dial checks whether the peer has already caught
+up on an incoming connection. It can skip opening another subscription.
+This does not guarantee one connection per pair. Closing the other
+stream unilaterally at f79e84c caused a ten-host join timeout. Delaying
+the backup on first contact at 45dfcde still left many duplicates.
+
+[Five release runs](dial-check.jsonl) used the same owner workload as
+above. Ten processes took a median 403 ms to join. Median publication
+p95 was 37.5 ms, decoded reads 0.286 ms, recovery 26.5 ms and the slowest
+recovery 131 ms. Three-process median recovery rose from 15 to 116 ms.
+Which side restarts affects the backup delay. Ten-host traffic remained
+about 1.16 MB. Fewer open connections did not halve traffic.
