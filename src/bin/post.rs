@@ -28,10 +28,16 @@ async fn open(s: Arc<Session>, stream: UnixStream) -> Result<()> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
-    let dir = Path::new(args.get(1).context("post key|invite|serve|visit DIR ...")?);
+    let dir = Path::new(
+        args.get(1)
+            .context("post key|invite|join|serve|visit DIR ...")?,
+    );
     match args[0].as_str() {
         "key" => println!("{}", direct::key(dir)?),
         "invite" => println!("{}", direct::invite(dir, &args[2..])?),
+        "join" if args.len() == 5 => {
+            direct::join(dir, args[2].parse()?, args[3].parse()?, args[4].parse()?).await?
+        }
         "serve" => direct::serve(dir).await?,
         "visit" => {
             let sock = dir.join("dial.sock");

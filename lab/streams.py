@@ -40,7 +40,7 @@ with tempfile.TemporaryDirectory() as root:
         for env in ["prod", "stage"]:
             d = Path(root) / env
             admin, host, reader = [d / x for x in ["admin", "host", "reader"]]
-            run(post, "key", admin)
+            admin_key = run(post, "key", admin)
             key = run(post, "key", host)
             reader.mkdir()
             shutil.copy(shared / "key", reader / "key")
@@ -60,11 +60,11 @@ with tempfile.TemporaryDirectory() as root:
                 "127.0.0.1:0",
                 "reader",
             )
-            for p in (host, reader):
-                (p / "invite").write_text(invite)
+            (host / "invite").write_text(invite)
             start(go, host, "host", env)
             wait(host / "operator.sock")
             start(post, "serve", host)
+            run(post, "join", reader, admin_key, key, addr)
             start(post, "visit", reader, env)
             wait(reader / "dial.sock")
             watcher = start(go, reader, env, "watch")

@@ -10,7 +10,7 @@ use std::{
     fs,
     io::Write,
     net::SocketAddr,
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -47,6 +47,12 @@ struct Invite {
     signature: Signature,
 }
 impl Directory {
+    fn machine(&self, id: EndpointId) -> Result<&Member> {
+        self.members
+            .values()
+            .find(|m| m.key == id && m.role == Role::Machine)
+            .context("not a serving member")
+    }
     fn message(&self) -> Vec<u8> {
         serde_json::to_vec(&(PROTOCOL, self)).unwrap()
     }
@@ -84,7 +90,10 @@ fn secret(dir: &Path) -> Result<SecretKey> {
     ))
 }
 pub fn key(dir: &Path) -> Result<EndpointId> {
-    fs::create_dir_all(dir)?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
     if !dir.join("key").exists() {
         let mut f = fs::OpenOptions::new()
             .create_new(true)
@@ -164,6 +173,30 @@ async fn exchange(conn: &Connection, book: &Invite) -> Result<Invite> {
     );
     Ok(other)
 }
+/// Bootstrap a previously admitted key through one trusted contact.
+pub async fn join(
+    dir: &Path,
+    admin: EndpointId,
+    entry: EndpointId,
+    addr: SocketAddr,
+) -> Result<()> {
+    ensure!(!dir.join("invite").exists(), "already joined");
+    let ep = endpoint(secret(dir)?, "0.0.0.0:0".parse()?).await?;
+    let conn = timeout(
+        Duration::from_secs(5),
+        ep.connect(EndpointAddr::new(entry).with_ip_addr(addr), PROTOCOL),
+    )
+    .await??;
+    let (mut tx, mut rx) = conn.open_bi().await?;
+    tx.write_all(&[0]).await?;
+    tx.finish()?;
+    let book =
+        Invite::parse(&timeout(Duration::from_secs(5), rx.read_to_end(1024 * 1024)).await??)?;
+    ensure!(book.directory.admin == admin, "wrong authority");
+    book.directory.role(ep.id())?;
+    book.save(dir)
+}
+
 pub struct Session {
     ep: Endpoint,
     book: Invite,
@@ -291,12 +324,14 @@ impl Server {
         let mut op = [0];
         rx.read_exact(&mut op).await?;
         if op == [0] {
-            let offered = Invite::parse(&rx.read_to_end(1024 * 1024).await?)?;
-            self.learn(offered)?;
+            let bytes = rx.read_to_end(1024 * 1024).await?;
+            if !bytes.is_empty() {
+                self.learn(Invite::parse(&bytes)?)?;
+            }
             let bytes = {
                 let book = self.book.borrow();
                 book.directory.role(peer)?;
-                book.directory.role(self.id)?;
+                book.directory.machine(self.id)?;
                 serde_json::to_vec(&*book)?
             };
             tx.write_all(&bytes).await?;
@@ -306,7 +341,7 @@ impl Server {
         ensure!(op == [1], "unknown operation");
         let path = {
             let book = self.book.borrow();
-            book.directory.role(self.id)?;
+            book.directory.machine(self.id)?;
             self.dir.join(book.directory.role(peer)?)
         };
         let mut app = UnixStream::connect(path).await?;
@@ -317,12 +352,7 @@ impl Server {
 pub async fn serve(dir: &Path) -> Result<()> {
     let sk = secret(dir)?;
     let book = Invite::load(dir)?;
-    let me = book
-        .directory
-        .members
-        .values()
-        .find(|m| m.key == sk.public() && m.role == Role::Machine)
-        .context("not enrolled")?;
+    let me = book.directory.machine(sk.public())?;
     let ep = endpoint(sk, me.addr).await?;
     let server = Arc::new(Server {
         dir: dir.into(),
