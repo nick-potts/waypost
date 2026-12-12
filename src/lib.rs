@@ -75,7 +75,13 @@ impl Network {
                 .collect();
             let index = ids.iter().position(|id| **id == self.name).unwrap();
             if ids.len() <= 6 {
-                peers.extend(ids[index + 1..].iter().map(|id| (*id).clone()));
+                // Orient the complete graph as a ring so each restarted node can dial out.
+                let n = ids.len();
+                for step in 1..=n / 2 {
+                    if 2 * step != n || index < n / 2 {
+                        peers.insert(ids[(index + step) % n].clone());
+                    }
+                }
             } else {
                 for step in [1, ids.len().isqrt()] {
                     peers.insert(ids[(index + step) % ids.len()].clone());
@@ -361,5 +367,46 @@ impl State {
                 .get(&(id.clone(), c.name.clone(), true))
                 .is_some_and(|r| r.change.version == c.version && r.change.value == hash)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn forwarding_does_not_authorize_changes() {
+        let operator = SecretKey::generate();
+        let relay = SecretKey::generate();
+        let network: Network = serde_json::from_value(json!({
+            "name":"relay", "writers":{"web":"cli"},
+            "members":{
+                "cli":{"addr":"127.0.0.1:1","topics":["web"],"key":operator.public()},
+                "relay":{"addr":"127.0.0.1:2","topics":["web"],"key":relay.public()}
+            }
+        }))
+        .unwrap();
+        let change = Change {
+            owner: "cli".into(),
+            name: "web".into(),
+            version: 1,
+            value: "green".into(),
+            required: vec!["relay".into()],
+        };
+        let mut r = Record {
+            signature: operator.sign(&message(&change, false)),
+            change,
+            receipt: false,
+            via: Some(relay.public()),
+        };
+        r.verify(&network).unwrap();
+        r.change.value = "blue".into();
+        assert!(r.verify(&network).is_err());
+        r.signature = relay.sign(&message(&r.change, false));
+        assert!(r.verify(&network).is_err());
+        r.change.owner = "relay".into();
+        r.signature = relay.sign(&message(&r.change, false));
+        assert!(r.verify(&network).is_err());
     }
 }
