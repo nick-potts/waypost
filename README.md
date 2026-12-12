@@ -63,6 +63,13 @@ streams "$d/cli" b inspect
 kill "$visit_pid" "$app_pid" "$b_pid"
 ```
 
+Direct addresses work by default. If some members cannot exchange UDP,
+set `WAYPOST_RELAY` to your Iroh relay URL when you create the first
+invitation. A machine using `post join` needs the hint too, until it
+gets the signed directory. Members starting with an invitation and
+visitors learn the URL from it. Iroh chooses a path. Losing the relay
+can still break a call if there is no working direct path.
+
 ## Write a command
 
 Here is a complete request once you have the directory. Rust embeds the

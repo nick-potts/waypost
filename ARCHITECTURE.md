@@ -94,8 +94,11 @@ that case. The model says nothing about future health or drain time.
   supply authenticated identity, concurrent streams, datagrams and path
   events. A datagram cannot establish application success. Streaming logs,
   sending content and calling a service all use the same byte stream here.
-  The Minimal preset disables public relays and discovery. NAT traversal,
-  migration and relay fallback have no evidence in this lab.
+  The Minimal preset starts without public relays or discovery. A signed
+  optional URL enables Iroh's own relay. [The lab](lab/README.md#an-optional-relay)
+  blocks UDP. It leaves public NAT traversal, in-flight migration and
+  relay availability outside the claim. An embedded endpoint keeps its
+  application's transport settings.
 - [Tickets](https://docs.rs/iroh-tickets/latest/iroh_tickets/endpoint/struct.EndpointTicket.html)
   describe contact information. They do not grant administrative authority.
   A signed roster binds names, permissions and removal to one issuer.

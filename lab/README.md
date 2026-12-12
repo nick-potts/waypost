@@ -139,3 +139,32 @@ join time differed before the first read. This suggests testing batched
 reads first, but the difference cannot be attributed entirely to the API.
 A thousand hosts require 999,000 directed subscriptions. We stopped at
 100 because this design already misses the 50 ms all-reader target here.
+
+## An optional relay
+
+Use a disposable Linux network namespace. The script starts a stock
+Iroh development relay on loopback with no external interfaces, then
+blocks every UDP packet. This tests a missing path. It does not imitate
+every NAT, prove migration of a particular connection or test a public
+relay. The development server speaks plain HTTP. Keep it isolated.
+
+```sh
+cargo build --locked --bin post
+cargo install --locked --debug --features server --version '=1.2.0' iroh-relay
+IROH_RELAY="$(command -v iroh-relay)" lab/relay.sh
+```
+
+With only the direct address the first join timed out. Giving Iroh one
+relay URL allowed all independent writers on two and three machines to
+reach every reader, recover after a crash and keep their last values.
+The two, three and ten machine command runs each completed 50 calls
+after losing their entry. The existing identity, directory signature,
+stream protocol and application handlers stayed the same. An independent
+three-host deployment supplied the hint only at network creation.
+
+A three-second visit deadline cut off the first command twice while
+the server was still registering at the relay. The visit now uses the
+transport timeout. This can delay fallback when an entry is down. The
+owner subscriptions still retry independently. A one-way UDP block
+also failed on startup in a separate application test. We have no
+evidence that a relay can repair an arbitrary partial path.

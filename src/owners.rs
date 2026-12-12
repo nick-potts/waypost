@@ -4,7 +4,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId, SecretKey,
+    Endpoint, EndpointId, SecretKey,
     endpoint::{ConnectOptions, Connection, RecvStream, SendStream},
     protocol::{AcceptError, ProtocolHandler, Router},
 };
@@ -88,7 +88,8 @@ impl Node {
         addr: SocketAddr,
         server: Option<Arc<Server>>,
     ) -> Result<Self> {
-        let ep = direct::endpoint(key, addr).await?;
+        let relay = server.as_ref().and_then(|s| s.relay());
+        let ep = direct::endpoint(key, addr, relay).await?;
         let node = Self::new(dir, name, ep.clone(), server)?;
         let router = Router::builder(ep).accept(ALPN, node.protocol()).spawn();
         let mut stop = node.0.members.subscribe();
@@ -422,9 +423,10 @@ async fn connect(
     // Negotiate the owner link timeout without changing an attached
     // endpoint's idle policy for application protocols.
     let opts = ConnectOptions::new().with_transport_config(direct::transport()?);
+    let relay = current(weak)?.server.as_ref().and_then(|s| s.relay());
     let conn = tokio::time::timeout(Duration::from_secs(2), async {
         let dial = ep
-            .connect_with_opts(EndpointAddr::new(id).with_ip_addr(addr), ALPN, opts)
+            .connect_with_opts(direct::target(id, addr, relay), ALPN, opts)
             .await?;
         Ok::<_, anyhow::Error>(dial.await?)
     })

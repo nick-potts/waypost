@@ -2,7 +2,7 @@
 use crate::ALPN;
 use anyhow::{Context, Result, ensure};
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId, SecretKey, Signature,
+    Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, Signature,
     endpoint::{Connection, presets},
 };
 use serde::{Deserialize, Serialize};
@@ -42,6 +42,8 @@ struct Directory {
     admin: EndpointId,
     revision: u64,
     members: BTreeMap<String, Member>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    relay: Option<RelayUrl>,
 }
 #[derive(Serialize, Deserialize, Clone)]
 struct Invite {
@@ -152,6 +154,7 @@ fn edit(dir: &Path, change: Option<&str>, args: &[String], assignment: &str) -> 
         Directory {
             admin: sk.public(),
             revision: 0,
+            relay: bootstrap_relay()?,
             members: BTreeMap::new(),
         }
     };
@@ -205,8 +208,32 @@ pub(crate) fn transport() -> Result<iroh::endpoint::QuicTransportConfig> {
         .build())
 }
 
-pub(crate) async fn endpoint(sk: SecretKey, bind: SocketAddr) -> Result<Endpoint> {
-    Ok(Endpoint::builder(presets::Minimal)
+// Only the first invitation or a join without an invitation needs a hint.
+fn bootstrap_relay() -> Result<Option<RelayUrl>> {
+    Ok(std::env::var("WAYPOST_RELAY")
+        .ok()
+        .map(|s| s.parse())
+        .transpose()?)
+}
+
+pub(crate) fn target(id: EndpointId, addr: SocketAddr, relay: Option<RelayUrl>) -> EndpointAddr {
+    let dst = EndpointAddr::new(id).with_ip_addr(addr);
+    match relay {
+        Some(url) => dst.with_relay_url(url),
+        None => dst,
+    }
+}
+
+pub(crate) async fn endpoint(
+    sk: SecretKey,
+    bind: SocketAddr,
+    relay: Option<RelayUrl>,
+) -> Result<Endpoint> {
+    let mut builder = Endpoint::builder(presets::Minimal);
+    if let Some(url) = relay {
+        builder = builder.relay_mode(RelayMode::custom([url]));
+    }
+    Ok(builder
         .secret_key(sk)
         .clear_ip_transports()
         .bind_addr(bind)?
@@ -240,10 +267,11 @@ pub async fn join(
     addr: SocketAddr,
 ) -> Result<()> {
     ensure!(!dir.join("invite").exists(), "already joined");
-    let ep = endpoint(secret(dir)?, "0.0.0.0:0".parse()?).await?;
+    let relay = bootstrap_relay()?;
+    let ep = endpoint(secret(dir)?, "0.0.0.0:0".parse()?, relay.clone()).await?;
     let conn = timeout(
         Duration::from_secs(5),
-        ep.connect(EndpointAddr::new(entry).with_ip_addr(addr), ALPN),
+        ep.connect(target(entry, addr, relay), ALPN),
     )
     .await??;
     let book = exchange(&conn, admin, None).await?;
@@ -262,7 +290,7 @@ impl Session {
         let sk = secret(dir)?;
         let book = Invite::load(dir)?;
         book.directory.role(sk.public())?;
-        let ep = endpoint(sk, "0.0.0.0:0".parse()?).await?;
+        let ep = endpoint(sk, "0.0.0.0:0".parse()?, book.directory.relay.clone()).await?;
         let mut s = Self {
             ep,
             book,
@@ -297,8 +325,8 @@ impl Session {
             .get(name)
             .context("unknown destination")?;
         ensure!(m.role == Role::Machine, "not a machine");
-        let addr = EndpointAddr::new(m.key).with_ip_addr(m.addr);
-        Ok(timeout(Duration::from_secs(3), self.ep.connect(addr, ALPN)).await??)
+        let addr = target(m.key, m.addr, self.book.directory.relay.clone());
+        Ok(self.ep.connect(addr, ALPN).await?)
     }
     pub async fn dial(
         &self,
@@ -350,6 +378,9 @@ impl Server {
                 id,
             }),
         ))
+    }
+    pub(crate) fn relay(&self) -> Option<RelayUrl> {
+        self.book.borrow().directory.relay.clone()
     }
     pub(crate) fn members(&self) -> BTreeMap<String, (EndpointId, SocketAddr)> {
         let b = self.book.borrow();
@@ -404,10 +435,7 @@ impl Server {
                 }
                 let (server, ep) = (self.clone(), ep.clone());
                 tokio::spawn(async move {
-                    if let Ok(conn) = ep
-                        .connect(EndpointAddr::new(id).with_ip_addr(addr), ALPN)
-                        .await
-                    {
+                    if let Ok(conn) = ep.connect(target(id, addr, server.relay()), ALPN).await {
                         let _ = server.refresh(&conn).await;
                     }
                 });
