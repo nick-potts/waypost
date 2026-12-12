@@ -101,3 +101,41 @@ p95 was 37.5 ms, decoded reads 0.286 ms, recovery 26.5 ms and the slowest
 recovery 131 ms. Three-process median recovery rose from 15 to 116 ms.
 Which side restarts affects the backup delay. Ten-host traffic remained
 about 1.16 MB. Fewer open connections did not halve traffic.
+
+## One hundred concurrent owners
+
+Run `lab/scale.sh` and `BATCH_READS=1 lab/scale.sh` five times each.
+Both use 100 independent release processes, a private Linux namespace,
+100 fixed loopback ports and the owners.py deadlines. The first attempt
+exhausted the driver's file descriptors. The script raises the soft limit
+to handle 9,900 simultaneous Unix reads. The second version follows one
+changes stream per reader using the same API as Uncloud. Each reader
+checks the owner, version and value it received for all other owners.
+Neither version times a cached pointer. A single Python driver decodes
+the replies, so the results include its scheduling and parsing cost.
+
+| Median of five runs | [Individual reads](hundred.jsonl) | [Batched watches](hundred-batch.jsonl) |
+|---|---:|---:|
+| Chain of joins to all caught up | 11.69 s | 18.92 s |
+| Publish to last reader p95 | 2.171 s | 1.125 s |
+| Decoded local read p50 | 0.225 ms | 0.311 ms |
+| Restart to first recovered value | 270 ms | 389 ms |
+| Aggregate RSS | 3.37 GB | 3.37 GB |
+| Aggregate disk | 434 MB | 434 MB |
+| Active CPU across processes | 56.25 s | 53.12 s |
+| CPU in first idle second | 900 ms | 30 ms |
+| Loopback transmit | 141.9 MB | 146.2 MB |
+
+Each of ten measured rounds sends a 1 KiB value from each owner.
+That means about 101 MB of application data across 99,000 deliveries,
+before envelopes, encryption, acknowledgements and unrelated traffic.
+CPU excludes the driver. RSS includes shared pages per process. Links
+in the data are the required directed subscriptions, not measured QUIC
+connections. A one-second idle sample includes outstanding traffic.
+
+These runs used 413b121 with lab changes only. Other builds ran on the
+same host. These are consecutive groups, not alternating pairs. Even
+join time differed before the first read. This suggests testing batched
+reads first, but the difference cannot be attributed entirely to the API.
+A thousand hosts require 999,000 directed subscriptions. We stopped at
+100 because this design already misses the 50 ms all-reader target here.

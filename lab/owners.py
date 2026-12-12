@@ -72,8 +72,40 @@ async def run(root, n):
                 assert observed == c
             times.append((now() - t) * 1000)
 
+        async def batched(i):
+            # One subscription per reader, as used in Uncloud. Time each
+            # writer through validation by its last reader, as above.
+            started = {}
+            finished = {}
+
+            async def publish(h):
+                started[h.name] = now()
+                return await rpc(h, "publish", name="state", value=json.dumps([h.name, i, "x" * 1024]))
+
+            async def observe(h):
+                known = {p.name: i for p in hosts if p != h}
+                pending = set(known)
+                while pending:
+                    update = await rpc(h, "changes", name="state", known=known)
+                    assert set(update["members"]) == set(known)
+                    for c in update["changes"]:
+                        owner = c["owner"]
+                        pending.remove(owner)
+                        assert c == dict(owner=owner, name="state", version=i + 1,
+                                         value=json.dumps([owner, i, "x" * 1024]))
+                        known[owner] = c["version"]
+                        finished[owner] = now()
+
+            writes, _ = await a.gather(a.gather(*map(publish, hosts)), a.gather(*map(observe, hosts)))
+            for h, c in zip(hosts, writes):
+                assert c["owner"] == h.name and c["version"] == i + 1
+                times.append((finished[h.name] - started[h.name]) * 1000)
+
         async def roundtrip(i):
-            await a.gather(*(write(h, i) for h in hosts))
+            if os.environ.get("BATCH_READS"):
+                await batched(i)
+            else:
+                await a.gather(*(write(h, i) for h in hosts))
 
         await roundtrip(0)
         times.clear()
