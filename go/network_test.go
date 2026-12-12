@@ -117,6 +117,10 @@ func TestAssignmentSurvivesAnOfflineOwner(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer visit.Close()
+	assigned, err := Assignments(ctx, admin)
+	if err != nil || len(assigned) != 1 || assigned["a"] != "first" {
+		t.Fatal(assigned, err)
+	}
 	remaining, _, err := node.Assignments(ctx, revision)
 	if err != nil || len(remaining) != 1 || remaining["a"] != "first" {
 		t.Fatal(remaining, err)

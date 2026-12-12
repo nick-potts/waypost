@@ -207,7 +207,12 @@ let (members_revision, members) = node.assignments(0).await?;
 let (_, next) = node.assignments(members_revision).await?;
 ```
 
-The result includes this machine and all other admitted machines.
+A visiting CLI can also read its verified directory with
+`waypost.Assignments(ctx, dir)` in Go or `session.assignments()` in Rust.
+This is the snapshot from the start of the visit. Start a new visit
+to see a later invitation.
+
+The result includes all admitted machines.
 Use `peers` to see which ones have a live observation connection.
 An embedded application that manages its own membership already owns
 this information. Only a node using a signed directory serves assignments.

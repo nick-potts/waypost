@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -39,12 +40,23 @@ func Dial(ctx context.Context, dir, name string) (net.Conn, error) {
 
 // Names lists machines from this visit's invitation, including offline ones.
 func Names(ctx context.Context, dir string) ([]string, error) {
+	entries, err := Assignments(ctx, dir)
+	names := make([]string, 0, len(entries))
+	for name := range entries {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	return names, err
+}
+
+// Assignments returns this visit's signed machine directory, including offline members.
+func Assignments(ctx context.Context, dir string) (map[string]string, error) {
 	conn, line, err := open(ctx, dir, "?")
 	if err != nil {
 		return nil, err
 	}
 	defer conn.Close()
-	var names []string
+	var names map[string]string
 	err = json.Unmarshal([]byte(line), &names)
 	return names, err
 }

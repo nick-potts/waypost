@@ -49,6 +49,13 @@ struct Invite {
     signature: Signature,
 }
 impl Directory {
+    fn assignments(&self) -> BTreeMap<String, String> {
+        self.members
+            .iter()
+            .filter(|(_, m)| m.role == Role::Machine)
+            .map(|(name, m)| (name.clone(), m.assignment.clone()))
+            .collect()
+    }
     fn machine(&self, id: EndpointId) -> Result<&Member> {
         self.members
             .values()
@@ -276,13 +283,11 @@ impl Session {
         Ok(s)
     }
     pub fn names(&self) -> Vec<String> {
-        self.book
-            .directory
-            .members
-            .iter()
-            .filter(|(_, m)| m.role == Role::Machine)
-            .map(|(n, _)| n.clone())
-            .collect()
+        self.assignments().into_keys().collect()
+    }
+    /// Operator-signed application data for each machine, including offline members.
+    pub fn assignments(&self) -> BTreeMap<String, String> {
+        self.book.directory.assignments()
     }
     async fn connect(&self, name: &str) -> Result<Connection> {
         let m = self
@@ -363,14 +368,7 @@ impl Server {
         let mut book = self.book.subscribe();
         let latest = book.wait_for(|b| b.directory.revision > after).await?;
         latest.directory.machine(self.id)?;
-        let entries = latest
-            .directory
-            .members
-            .iter()
-            .filter(|(_, m)| m.role == Role::Machine)
-            .map(|(name, m)| (name.clone(), m.assignment.clone()))
-            .collect();
-        Ok((latest.directory.revision, entries))
+        Ok((latest.directory.revision, latest.directory.assignments()))
     }
 
     fn learn(&self, offered: Invite) -> Result<()> {

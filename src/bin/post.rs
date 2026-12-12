@@ -14,7 +14,7 @@ async fn open(s: Arc<Session>, stream: UnixStream) -> Result<()> {
     let name = line.trim_end();
     if name == "?" {
         local
-            .write_all(format!("{}\n", serde_json::to_string(&s.names())?).as_bytes())
+            .write_all(format!("{}\n", serde_json::to_string(&s.assignments())?).as_bytes())
             .await?;
         return Ok(());
     }
