@@ -24,6 +24,8 @@ enum Request {
     Publish {
         name: String,
         value: String,
+        #[serde(default)]
+        required: Vec<String>,
     },
     Snapshot {
         owner: String,
@@ -33,12 +35,6 @@ enum Request {
         owner: String,
         name: String,
         after: u64,
-    },
-    Begin {
-        name: String,
-        previous: u64,
-        value: String,
-        required: Vec<String>,
     },
     Wait {
         change: Change,
@@ -52,17 +48,14 @@ async fn answer(n: Node, line: &[u8]) -> Result<Value> {
     Ok(match serde_json::from_slice(line)? {
         Identity => json!(n.name()),
         Peers { previous } => json!(n.peers(previous).await),
-        Publish { name, value } => json!(n.publish(&name, &value)?),
         Snapshot { owner, name } => json!(n.snapshot(&owner, &name)?),
         Next { owner, name, after } => json!(n.next(&owner, &name, after).await?),
-        Begin {
+        Publish {
             name,
-            previous,
             value,
             required,
-        } => json!(n.begin(
+        } => json!(n.publish(
             &name,
-            previous,
             &value,
             &required.iter().map(String::as_str).collect::<Vec<_>>()
         )?),

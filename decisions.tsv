@@ -3,3 +3,4 @@ ts	phase	decision	why	evidence	result
 2026-12-12T04:06:12+00:00	transport	Bound QUIC idle detection to four seconds	The remote kill stalled the first withdrawal for over 15 seconds	lab/network.py	Relay and two restart scenarios passed
 2026-12-12T04:09:42+00:00	shape	Compare sparse with direct links	Full connectivity scales quadratically	lab/initial.jsonl	1000 processes exchanged eight concurrent writes on 2000 links
 2026-12-12T04:15:28+00:00	recovery	Balance dial directions for three to six machines	A passive node waited for the other end to detect a crash	lab/results.jsonl and lab/balanced.jsonl	Three-node restart fell from 4310 to 12 ms at the median
+2026-12-12T04:21:20+00:00	API	One publication operation with optional receipts	One CLI can replace its own unfinished change without taking a lock or presenting a version	lab/network.py and lab/model.py	515 states checked with supersession and restart

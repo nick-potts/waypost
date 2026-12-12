@@ -50,8 +50,8 @@ func (n *Node) call(ctx context.Context, req request, out any) error {
 	}
 	return json.Unmarshal(reply.Result, out)
 }
-func (n *Node) Publish(ctx context.Context, name, value string) (c Change, err error) {
-	err = n.call(ctx, request{"op": "publish", "name": name, "value": value}, &c)
+func (n *Node) Publish(ctx context.Context, name, value string, required ...string) (c Change, err error) {
+	err = n.call(ctx, request{"op": "publish", "name": name, "value": value, "required": append([]string{}, required...)}, &c)
 	return
 }
 func (n *Node) Snapshot(ctx context.Context, owner, name string) (c *Change, err error) {
@@ -60,10 +60,6 @@ func (n *Node) Snapshot(ctx context.Context, owner, name string) (c *Change, err
 }
 func (n *Node) Next(ctx context.Context, owner, name string, after uint64) (c Change, err error) {
 	err = n.call(ctx, request{"op": "next", "owner": owner, "name": name, "after": after}, &c)
-	return
-}
-func (n *Node) Begin(ctx context.Context, name string, previous uint64, value string, required []string) (c Change, err error) {
-	err = n.call(ctx, request{"op": "begin", "name": name, "previous": previous, "value": value, "required": required}, &c)
 	return
 }
 func (n *Node) Applied(ctx context.Context, c Change) error {

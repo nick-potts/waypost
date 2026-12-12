@@ -1,5 +1,5 @@
 use anyhow::Result;
-use std::{env,fs,path::PathBuf};
+use std::{env, fs, path::PathBuf};
 use waypost::Node;
 
 #[tokio::main(flavor = "current_thread")]

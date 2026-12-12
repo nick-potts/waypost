@@ -1,36 +1,59 @@
 # Waypost
 
-Each machine tells its neighbours what it sees. You can read the last known
-values on any machine, even offline. To change something, ask its owner.
-To learn whether other machines acted on it, wait for their own reports.
+Each machine publishes what it sees. Other machines read their local copy,
+even offline. When an action depends on someone else finishing work, ask
+those machines to report success.
 
-## Try a cutover
+Waypost is an experiment for applications with **one operator changing a
+service at a time**. Independent machines can publish concurrently. No
+machine has to win an election before it can work.
 
-One machine owns the route for a service. Any entry can forward an operator's
-request to that owner. The owner chooses both readers before it publishes.
-The example starts after the replacement has passed its health check.
+## Run a three-machine example
+
+Use Linux, Rust 1.97, Go 1.22 or newer and Python 3.11 or newer.
+
+```sh
+cargo build --locked --bins --examples
+python3 lab/tutorial.py
+```
+
+A Go client publishes a banner. Two Rust processes each save and read back
+their copy. The client prints “Version 1 installed on both machines”.
+The [driver](lab/tutorial.py) creates temporary keys, starts the machines
+on loopback and checks both files. See the [Go writer](go/example/main.go)
+and [Rust reader](examples/reader.rs).
+
+## Build a cutover
+
+Keep the operator key on the CLI machine. Pin it as the writer of
+`web`. Connect through any member allowed to see that topic.
+Once the new backend is ready, publish the target and the names of all
+required readers together. The same operation without readers publishes
+an ordinary observation.
 
 ```rust
-let change = node.begin("web", previous, "green", &["east", "west"])?;
+let node = waypost::Node::open(dir).await?;
+let change = node.publish("web", "green", &["east", "west"])?;
 node.wait(&change).await?;
 retire("blue")?;
 ```
 
 ```go
-change, err := node.Begin(ctx, "web", previous, "green", []string{"east", "west"})
+node := waypost.Open(socket)
+change, err := node.Publish(ctx, "web", "green", "east", "west")
 if err != nil { return err }
 if err := node.Wait(ctx, change); err != nil { return err }
 return retire("blue")
 ```
 
-Each reader runs the same loop. It catches up immediately on startup.
-Install must save the configuration used on restart and verify the live result.
-An error stops the loop before it can acknowledge the change.
+Each reader runs one loop. Start at zero to install the latest value on
+restart. Here `install` must check the live result and save what the process
+will load on restart. If either step fails, return the error without a receipt.
 
 ```rust
 let mut seen = 0;
 loop {
-    let next = node.next("owner", "web", seen).await?;
+    let next = node.next("cli", "web", seen).await?;
     install(&next.value)?;
     node.applied(&next)?;
     seen = next.version;
@@ -40,7 +63,7 @@ loop {
 ```go
 var seen uint64
 for {
-    next, err := node.Next(ctx, "owner", "web", seen)
+    next, err := node.Next(ctx, "cli", "web", seen)
     if err != nil { return err }
     if err := install(next.Value); err != nil { return err }
     if err := node.Applied(ctx, next); err != nil { return err }
@@ -48,12 +71,27 @@ for {
 }
 ```
 
-Use Publish for ordinary observations and Snapshot to read them locally.
-A disconnected machine stays visible. Publish an empty inventory to withdraw.
-Next waits for a newer value and can skip intermediate versions.
+## Predict failures
 
-Begin checks the previous version and rejects competing writes while receipts
-are outstanding. A timeout leaves the change pending. Fetch the current change
-with Snapshot and resume Wait. Never reuse an old backend identifier.
-Serialize installation per slot. Never roll back on restart. A receipt records
-past success. It cannot guarantee that the reader stays alive.
+- **Publish** saves locally. An offline reader can catch up from any
+  connected neighbour that has a signed copy. A new publication supersedes
+  an unfinished one. It never waits for permission from the previous readers.
+- **Snapshot** returns the last local value or no value. A disconnected
+  machine remains visible. Publish an empty inventory to withdraw it.
+- **Next** checks the current version and waits for a newer value without a
+  gap. Readers can skip intermediate versions. Use direct calls for jobs
+  that must run on every request.
+- **Applied** saves a receipt for the exact change. A reader can do this
+  offline. Repeating it is safe.
+- **Wait** needs every named receipt. A superseded change returns an error.
+  A timeout leaves the old backend in place if the caller follows the example.
+  Reinspect the workload, read the current change with Snapshot and resume
+  Wait if it still describes the intended replacement. A receipt proves a
+  past installation. It cannot promise continued health.
+
+In Rust, use Tokio timeouts around waits. Go uses contexts. Keep the key and
+database together. Give each environment its own keys and topic names.
+The local socket grants the machine's authority to whoever can open it.
+
+Read [architecture and limits](ARCHITECTURE.md) and [the measurements](lab/README.md)
+before trying a larger network. Use disposable state only.

@@ -230,35 +230,10 @@ impl Node {
             watch.changed().await?;
         }
     }
-    pub fn publish(&self, name: &str, value: &str) -> Result<Change> {
-        self.write(name, None, value, &[])
-    }
-    pub fn begin(
-        &self,
-        name: &str,
-        previous: u64,
-        value: &str,
-        required: &[&str],
-    ) -> Result<Change> {
-        ensure!(!required.is_empty(), "empty expectation");
-        self.write(name, Some(previous), value, required)
-    }
-    fn write(
-        &self,
-        name: &str,
-        previous: Option<u64>,
-        value: &str,
-        required: &[&str],
-    ) -> Result<Change> {
+    pub fn publish(&self, name: &str, value: &str, required: &[&str]) -> Result<Change> {
         let mut state = self.0.state.lock().unwrap();
         let old = state.rows.get(&(self.name().into(), name.into(), false));
         let version = old.map_or(0, |r| r.change.version);
-        if let Some(v) = previous {
-            ensure!(version == v, "stale version");
-            if let Some(r) = old {
-                ensure!(state.complete(&r.change), "previous change pending");
-            }
-        }
         let change = Change {
             owner: self.name().into(),
             name: name.into(),

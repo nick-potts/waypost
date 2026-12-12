@@ -14,7 +14,7 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	node := waypost.Open(os.Args[1])
-	change, err := node.Begin(ctx, "banner", 0, "Open for business", []string{"east", "west"})
+	change, err := node.Publish(ctx, "banner", "Open for business", "east", "west")
 	if err != nil {
 		log.Fatal(err)
 	}
