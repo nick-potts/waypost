@@ -17,8 +17,8 @@ The client opens a fresh link on a later call once Iroh notices a closure.
 There is no replay of failed work.
 
 The [Rust implementation](src/direct.rs) uses one ALPN. A stream begins
-with one byte for directory exchange or application traffic, or an owner subscription. The latter
-carries arbitrary bytes under QUIC flow control. A directory request can
+with one byte for directory exchange or application traffic, or an owner subscription. Application streams
+carry arbitrary bytes under QUIC flow control. A directory request can
 carry a newer signed list. The recipient returns its current list after
 checking membership. A higher revision prevents replay of a removed
 grant. It orders membership edits only. Keep the signing key and latest
@@ -29,8 +29,13 @@ One task follows each remote owner. It exchanges directories on
 connection and resumes after the last stored sequence. A separate
 introduction on directory edits reaches connected members even when only
 reader permissions change. Embedded hosts may supply their own membership
-via Node::bind and set_peers. That mode has no directory exchange or
-application listener. Existing streams can outlive revocation. A partition
+via `Node::attach` and `set_peers`. Register the handler on the existing
+endpoint alongside the application's protocols. Use `Node::bind` if
+Waypost should manage an endpoint on its own. Both paths use the
+same owner handler and omit directory exchange and the local application
+listener. Owner connections use a short idle timeout so a silent owner
+disappears promptly without imposing the same timeout on unrelated
+application protocols. Existing streams can outlive revocation. A partition
 delays removal. The experiments assume direct IP reachability. They do
 not establish NAT traversal, key rotation or secure initial key exchange.
 

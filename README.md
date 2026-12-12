@@ -162,3 +162,27 @@ For a live diagnostic, use `node.rtts()` in Rust or `node.RTTs(ctx)`
 in Go. Each duration estimates the round trip of Iroh's current selected
 path to a caught-up peer. It can change on migration. An absent sample
 does not establish that the machine is down.
+
+## Already running Iroh?
+
+Give Waypost the endpoint you already own. Your application supplies the
+names, endpoint IDs and addresses it trusts. Keep the node and router alive
+for as long as you want the network to run.
+
+```rust
+let node = waypost::Node::attach(dir, "a", endpoint.clone())?;
+node.set_peers(peers)?;
+let router = iroh::protocol::Router::builder(endpoint)
+    .accept(waypost::ALPN, node.protocol())
+    .accept(b"app/1", app)
+    .spawn();
+node.publish("inventory", "[]")?;
+// Serve the application here.
+router.shutdown().await?;
+```
+
+[The executable version](tests/attached.rs) runs both protocols on two
+real endpoints. They share the UDP socket, identity and address discovery.
+Each protocol negotiates its own QUIC connection. The application still
+decides which commands a peer can issue. Only an admitted owner can send
+its own observations. Update membership with `set_peers` when it changes.
