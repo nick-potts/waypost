@@ -192,17 +192,20 @@ pub(crate) async fn endpoint(sk: SecretKey, bind: SocketAddr) -> Result<Endpoint
         .await?)
 }
 
-async fn exchange(conn: &Connection, book: &Invite) -> Result<Invite> {
+async fn exchange(conn: &Connection, admin: EndpointId, offer: Option<&Invite>) -> Result<Invite> {
     let (mut tx, mut rx) = conn.open_bi().await?;
     tx.write_all(&[0]).await?;
-    tx.write_all(&serde_json::to_vec(book)?).await?;
+    if let Some(book) = offer {
+        tx.write_all(&serde_json::to_vec(book)?).await?;
+    }
     tx.finish()?;
-    let other =
-        Invite::parse(&timeout(Duration::from_secs(5), rx.read_to_end(1024 * 1024)).await??)?;
+    let reply = timeout(Duration::from_secs(5), rx.read_to_end(1024 * 1024)).await??;
     ensure!(
-        other.directory.admin == book.directory.admin,
-        "wrong network"
+        !reply.is_empty(),
+        "entry returned no directory. Check membership and connectivity"
     );
+    let other = Invite::parse(&reply)?;
+    ensure!(other.directory.admin == admin, "wrong network");
     Ok(other)
 }
 /// Bootstrap a previously admitted key through one trusted contact.
@@ -219,12 +222,7 @@ pub async fn join(
         ep.connect(EndpointAddr::new(entry).with_ip_addr(addr), PROTOCOL),
     )
     .await??;
-    let (mut tx, mut rx) = conn.open_bi().await?;
-    tx.write_all(&[0]).await?;
-    tx.finish()?;
-    let book =
-        Invite::parse(&timeout(Duration::from_secs(5), rx.read_to_end(1024 * 1024)).await??)?;
-    ensure!(book.directory.admin == admin, "wrong authority");
+    let book = exchange(&conn, admin, None).await?;
     book.directory.role(ep.id())?;
     ep.close().await;
     book.save(dir)
@@ -247,7 +245,7 @@ impl Session {
             links: BTreeMap::new(),
         };
         let conn = s.connect(entry).await?;
-        let other = exchange(&conn, &s.book).await?;
+        let other = exchange(&conn, s.book.directory.admin, Some(&s.book)).await?;
         if other.directory.revision > s.book.directory.revision {
             other.directory.role(s.ep.id())?;
             other.save(dir)?;
@@ -358,7 +356,7 @@ impl Server {
     }
     pub(crate) async fn refresh(&self, conn: &Connection) -> Result<()> {
         let book = self.book.borrow().clone();
-        self.learn(exchange(conn, &book).await?)
+        self.learn(exchange(conn, book.directory.admin, Some(&book)).await?)
     }
 
     pub(crate) async fn introduce(
