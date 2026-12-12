@@ -1,4 +1,5 @@
 //! A signed directory introduces peers. Each application stream terminates at its owner.
+use crate::ALPN;
 use anyhow::{Context, Result, ensure};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, SecretKey, Signature,
@@ -22,7 +23,6 @@ use tokio::{
     time::timeout,
 };
 
-pub(crate) const PROTOCOL: &[u8] = b"waypost/direct/1";
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 #[serde(rename_all = "lowercase")]
 enum Role {
@@ -54,7 +54,7 @@ impl Directory {
             .context("not a serving member")
     }
     fn message(&self) -> Vec<u8> {
-        serde_json::to_vec(&(PROTOCOL, self)).unwrap()
+        serde_json::to_vec(&(ALPN, self)).unwrap()
     }
     fn role(&self, id: EndpointId) -> Result<&str> {
         if id == self.admin {
@@ -181,7 +181,7 @@ pub(crate) async fn endpoint(sk: SecretKey, bind: SocketAddr) -> Result<Endpoint
         .secret_key(sk)
         .clear_ip_transports()
         .bind_addr(bind)?
-        .alpns(vec![PROTOCOL.into()])
+        .alpns(vec![ALPN.into()])
         .transport_config(
             iroh::endpoint::QuicTransportConfig::builder()
                 .max_idle_timeout(Some(Duration::from_secs(5).try_into()?))
@@ -219,7 +219,7 @@ pub async fn join(
     let ep = endpoint(secret(dir)?, "0.0.0.0:0".parse()?).await?;
     let conn = timeout(
         Duration::from_secs(5),
-        ep.connect(EndpointAddr::new(entry).with_ip_addr(addr), PROTOCOL),
+        ep.connect(EndpointAddr::new(entry).with_ip_addr(addr), ALPN),
     )
     .await??;
     let book = exchange(&conn, admin, None).await?;
@@ -276,7 +276,7 @@ impl Session {
             .context("unknown destination")?;
         ensure!(m.role == Role::Machine, "not a machine");
         let addr = EndpointAddr::new(m.key).with_ip_addr(m.addr);
-        Ok(timeout(Duration::from_secs(3), self.ep.connect(addr, PROTOCOL)).await??)
+        Ok(timeout(Duration::from_secs(3), self.ep.connect(addr, ALPN)).await??)
     }
     pub async fn dial(
         &self,
@@ -376,7 +376,7 @@ impl Server {
                 let (server, ep) = (self.clone(), ep.clone());
                 tokio::spawn(async move {
                     if let Ok(conn) = ep
-                        .connect(EndpointAddr::new(id).with_ip_addr(addr), PROTOCOL)
+                        .connect(EndpointAddr::new(id).with_ip_addr(addr), ALPN)
                         .await
                     {
                         let _ = server.refresh(&conn).await;

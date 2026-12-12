@@ -1,8 +1,12 @@
-use crate::direct::{self, PROTOCOL, Server};
+use crate::{
+    ALPN,
+    direct::{self, Server},
+};
 use anyhow::{Context, Result, ensure};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, SecretKey,
     endpoint::{Connection, RecvStream, SendStream},
+    protocol::{AcceptError, ProtocolHandler, Router},
 };
 use rusqlite::{Connection as Db, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -37,6 +41,38 @@ struct Inner {
 #[derive(Clone)]
 pub struct Node(Arc<Inner>);
 
+#[derive(Debug)]
+struct Handler(Weak<Inner>);
+
+impl ProtocolHandler for Handler {
+    async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        let peer = conn.remote_id();
+        // Only a standalone member accepts invitations and visits.
+        if !self.0.upgrade().is_some_and(|inner| {
+            inner.server.is_some() || inner.members.borrow().values().any(|(id, _)| *id == peer)
+        }) {
+            conn.close(0u8.into(), b"not a member");
+            return Ok(());
+        }
+        while let Ok((tx, mut rx)) = conn.accept_bi().await {
+            let weak = self.0.clone();
+            let link = conn.clone();
+            tokio::spawn(async move {
+                let mut op = [0];
+                if rx.read_exact(&mut op).await.is_err() {
+                    return;
+                }
+                if op == [3] {
+                    let _ = sync(&weak, peer, link, tx, rx).await;
+                } else if let Some(server) = weak.upgrade().and_then(|n| n.server.clone()) {
+                    let _ = server.handle(op, peer, tx, rx).await;
+                }
+            });
+        }
+        Ok(())
+    }
+}
+
 impl Node {
     pub async fn open(dir: &Path) -> Result<Self> {
         let (name, key, addr, server) = Server::load(dir)?;
@@ -52,8 +88,29 @@ impl Node {
         addr: SocketAddr,
         server: Option<Arc<Server>>,
     ) -> Result<Self> {
-        std::fs::create_dir_all(dir)?;
         let ep = direct::endpoint(key, addr).await?;
+        let node = Self::new(dir, name, ep.clone(), server)?;
+        let router = Router::builder(ep).accept(ALPN, node.protocol()).spawn();
+        let mut stop = node.0.members.subscribe();
+        tokio::spawn(async move {
+            while stop.changed().await.is_ok() {}
+            let _ = router.shutdown().await;
+        });
+        Ok(node)
+    }
+
+    /// Use the application's endpoint. Register `node.protocol()` on
+    /// `waypost::ALPN` and let the application shut down its own router.
+    pub fn attach(dir: &Path, name: &str, ep: Endpoint) -> Result<Self> {
+        Self::new(dir, name, ep, None)
+    }
+
+    pub fn protocol(&self) -> impl ProtocolHandler + use<> {
+        Handler(Arc::downgrade(&self.0))
+    }
+
+    fn new(dir: &Path, name: &str, ep: Endpoint, server: Option<Arc<Server>>) -> Result<Self> {
+        std::fs::create_dir_all(dir)?;
         let db = Db::open(dir.join("owners.db"))?;
         db.execute_batch("PRAGMA journal_mode=WAL;CREATE TABLE IF NOT EXISTS latest(owner TEXT, topic TEXT, seq INTEGER, value TEXT, PRIMARY KEY(owner,topic)); CREATE INDEX IF NOT EXISTS cursor ON latest(owner,seq)")?;
         let node = Self(Arc::new(Inner {
@@ -79,40 +136,6 @@ impl Node {
                 .await
             });
         }
-        let weak = Arc::downgrade(&node.0);
-        let ep = node.0.ep.clone();
-        let mut stop = node.0.members.subscribe();
-        tokio::spawn(async move {
-            loop {
-                let incoming = tokio::select! {
-                    r=stop.changed()=>{if r.is_err(){ep.close().await;return} continue},
-                    incoming=ep.accept()=>incoming,
-                };
-                let Some(incoming) = incoming else { return };
-                let weak = weak.clone();
-                let server = server.clone();
-                tokio::spawn(async move {
-                    let Ok(conn) = incoming.await else { return };
-                    while let Ok((tx, mut rx)) = conn.accept_bi().await {
-                        let weak = weak.clone();
-                        let server = server.clone();
-                        let peer = conn.remote_id();
-                        let link = conn.clone();
-                        tokio::spawn(async move {
-                            let mut op = [0];
-                            if rx.read_exact(&mut op).await.is_err() {
-                                return;
-                            }
-                            if op == [3] {
-                                let _ = sync(&weak, peer, link, tx, rx).await;
-                            } else if let Some(s) = server {
-                                let _ = s.handle(op, peer, tx, rx).await;
-                            }
-                        });
-                    }
-                });
-            }
-        });
         Ok(node)
     }
     pub fn name(&self) -> &str {
@@ -388,7 +411,7 @@ async fn connect(
 ) -> Result<()> {
     let conn: Connection = tokio::time::timeout(
         Duration::from_secs(2),
-        ep.connect(EndpointAddr::new(id).with_ip_addr(addr), PROTOCOL),
+        ep.connect(EndpointAddr::new(id).with_ip_addr(addr), ALPN),
     )
     .await
     .context("owner dial timed out")??;
