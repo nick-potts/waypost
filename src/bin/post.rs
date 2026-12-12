@@ -27,6 +27,14 @@ async fn open(s: Arc<Session>, stream: UnixStream) -> Result<()> {
     }
     Ok(())
 }
+fn attached() {
+    println!("ready");
+    std::thread::spawn(|| {
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+        std::process::exit(0);
+    });
+}
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
@@ -35,12 +43,21 @@ async fn main() -> Result<()> {
             .context("post key|invite|join|serve|visit DIR ...")?,
     );
     match args[0].as_str() {
+        "reader" if args.len() == 3 => {
+            if let Some(key) = direct::reader(dir, &args[2])? {
+                println!("{key}")
+            }
+        }
         "key" => println!("{}", direct::key(dir)?),
+        "admit" if args.len() == 6 => {
+            println!("{}", direct::amend(dir, &args[2], Some(&args[3..]))?)
+        }
+        "remove" if args.len() == 3 => println!("{}", direct::amend(dir, &args[2], None)?),
         "invite" => println!("{}", direct::invite(dir, &args[2..])?),
         "join" if args.len() == 5 => {
             direct::join(dir, args[2].parse()?, args[3].parse()?, args[4].parse()?).await?
         }
-        "serve" => local::serve(dir).await?,
+        "serve" => local::serve(dir, args.get(2).is_some_and(|s| s == "--attached")).await?,
         "visit" => {
             let sock = dir.join("dial.sock");
             if sock.exists() {
@@ -49,12 +66,7 @@ async fn main() -> Result<()> {
             let session = Arc::new(Session::visit(dir, args.get(2).context("entry")?).await?);
             let listener = UnixListener::bind(sock)?;
             if args.get(3).is_some_and(|s| s == "--attached") {
-                println!("ready");
-                std::thread::spawn(|| {
-                    let mut line = String::new();
-                    let _ = std::io::stdin().read_line(&mut line);
-                    std::process::exit(0);
-                });
+                attached();
             }
             loop {
                 let (stream, _) = listener.accept().await?;

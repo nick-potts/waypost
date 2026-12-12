@@ -72,7 +72,10 @@ func open(ctx context.Context, dir, name string) (net.Conn, string, error) {
 // Visit starts a temporary endpoint. Close it when the command ends.
 // One visitor owns DIR at a time. Closing stdin also covers an abrupt CLI exit.
 func Visit(ctx context.Context, dir, entry string) (io.Closer, error) {
-	cmd := exec.CommandContext(ctx, "post", "visit", dir, entry, "--attached")
+	return start(ctx, "visit", dir, entry)
+}
+func start(ctx context.Context, args ...string) (*visit, error) {
+	cmd := exec.CommandContext(ctx, "post", append(args, "--attached")...)
 	cmd.Stderr = os.Stderr
 	input, err := cmd.StdinPipe()
 	if err != nil {
@@ -88,9 +91,9 @@ func Visit(ctx context.Context, dir, entry string) (io.Closer, error) {
 	if line, err := bufio.NewReader(out).ReadString('\n'); err != nil || line != "ready\n" {
 		input.Close()
 		cmd.Wait()
-		return nil, fmt.Errorf("could not join through %s", entry)
+		return nil, fmt.Errorf("post %s did not become ready", args[0])
 	}
-	return visit{cmd, input}, nil
+	return &visit{cmd, input}, nil
 }
 
 type visit struct {

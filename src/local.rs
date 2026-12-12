@@ -68,13 +68,16 @@ async fn handle(n: Node, mut stream: UnixStream) -> Result<()> {
     stream.write_all(format!("{reply}\n").as_bytes()).await?;
     Ok(())
 }
-pub async fn serve(dir: &Path) -> Result<()> {
+pub async fn serve(dir: &Path, attached: bool) -> Result<()> {
     let node = Node::open(dir).await?;
     let socket = dir.join("node.sock");
     if socket.exists() {
         fs::remove_file(&socket)?;
     }
     let listener = UnixListener::bind(&socket)?;
+    if attached {
+        super::attached()
+    }
     loop {
         let (stream, _) = listener.accept().await?;
         let n = node.clone();

@@ -105,18 +105,57 @@ pub fn key(dir: &Path) -> Result<EndpointId> {
     Ok(secret(dir)?.public())
 }
 pub fn invite(dir: &Path, args: &[String]) -> Result<String> {
+    edit(dir, None, args)
+}
+
+/// Change one entry without asking the application to reconstruct the directory.
+pub fn amend(dir: &Path, name: &str, addition: Option<&[String]>) -> Result<String> {
+    let mut args = Vec::new();
+    if let Some(fields) = addition {
+        ensure!(fields.len() == 3, "expected key address role");
+        args.push(name.into());
+        args.extend_from_slice(fields);
+    }
+    edit(dir, Some(name), &args)
+}
+
+fn edit(dir: &Path, change: Option<&str>, args: &[String]) -> Result<String> {
+    ensure!(
+        args.len().is_multiple_of(4),
+        "expected NAME KEY IP:PORT ROLE groups"
+    );
     let sk = secret(dir)?;
-    ensure!(args.len() % 4 == 0, "expected NAME KEY IP:PORT ROLE groups");
-    let mut keys = HashSet::from([sk.public()]);
-    let mut members = BTreeMap::new();
+    let mut directory = if dir.join("invite").exists() {
+        Invite::load(dir)?.directory
+    } else {
+        Directory {
+            admin: sk.public(),
+            revision: 0,
+            members: BTreeMap::new(),
+        }
+    };
+    ensure!(directory.admin == sk.public(), "wrong authority");
+    directory.revision += 1;
+    let members = &mut directory.members;
+    if let Some(name) = change {
+        if let Some(old) = members.remove(name)
+            && !args.is_empty()
+        {
+            ensure!(
+                old.key == args[1].parse::<EndpointId>()?,
+                "name belongs to a different key"
+            );
+        }
+    } else {
+        members.clear();
+    }
     for a in args.chunks_exact(4) {
-        let key = a[1].parse()?;
         ensure!(
-            keys.insert(key) && !a[0].is_empty() && a[0] != "?" && !a[0].contains(['\n', '\r']),
-            "invalid name or duplicate key"
+            !a[0].is_empty() && a[0] != "?" && !a[0].contains(['\n', '\r']),
+            "invalid name"
         );
         let member = Member {
-            key,
+            key: a[1].parse()?,
             addr: a[2].parse()?,
             role: serde_json::from_value(a[3].clone().into())?,
         };
@@ -125,18 +164,11 @@ pub fn invite(dir: &Path, args: &[String]) -> Result<String> {
             "duplicate name"
         );
     }
-    let revision = if dir.join("invite").exists() {
-        let old = Invite::load(dir)?.directory;
-        ensure!(old.admin == sk.public(), "wrong authority");
-        old.revision + 1
-    } else {
-        1
-    };
-    let directory = Directory {
-        admin: sk.public(),
-        revision,
-        members,
-    };
+    let mut keys = HashSet::from([sk.public()]);
+    ensure!(
+        members.values().all(|m| keys.insert(m.key)),
+        "duplicate key"
+    );
     let i = Invite {
         signature: sk.sign(&directory.message()),
         directory,
@@ -388,4 +420,13 @@ impl Server {
         io::copy_bidirectional(&mut io::join(rx, tx), &mut app).await?;
         Ok(())
     }
+}
+
+pub fn reader(dir: &Path, name: &str) -> Result<Option<EndpointId>> {
+    Ok(Invite::load(dir)?
+        .directory
+        .members
+        .get(name)
+        .filter(|m| m.role == Role::Reader)
+        .map(|m| m.key))
 }
