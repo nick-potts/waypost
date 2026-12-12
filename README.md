@@ -1,28 +1,124 @@
 # Waypost
 
-Ask any machine for directions. Then talk to each destination yourself.
-The entry machine can leave. Your CLI needs a key and an invitation,
-and keeps no replica. A lost reply means the outcome is unknown.
+Ask any machine for directions. Then talk to the destination yourself.
 
-## First network
+Waypost is a Rust experiment for small networks. A command can start on
+your laptop, learn about a host from a neighbour and finish after that
+neighbour shuts down. The laptop needs a key. It keeps no database and
+runs no permanent daemon.
 
-Run `post key DIR` once per participant. Give the operator the printed
-public keys. Run `post invite ADMIN_DIR NAME KEY IP:PORT ROLE ...` to
-issue one signed address book. Give each machine that invitation as
-`DIR/invite`. Run `post serve DIR`. An application listens on
-`DIR/operator.sock` for changes and `DIR/read.sock` for inspection.
-Run `post visit ADMIN_DIR ENTRY` for the lifetime of a command.
-It refreshes the invitation from ENTRY and exposes `DIR/dial.sock`.
-Send a line with the machine name and read one line back. After OK,
-use the stream as an ordinary connection. The special name ? lists peers.
+**A successful dial gives you a stream. Only the application can say
+whether the work succeeded.** If the stream breaks after a request, ask
+the owner what happened before trying again.
 
-## Deploy
+## Try it in five minutes
 
-Open a stream to the host. Ask Docker whether the image exists. Send
-missing bytes, start or reuse the replacement and check its actual response.
-Ask each serving proxy to switch. A proxy replies only after saving its
-startup file and checking what it serves. If any reply is missing, leave
-both copies up. Run the command again through any machine. Check again
-before removing the old copy. The CLI owns this decision.
+Use disposable private directories on Linux, Rust 1.97, Go 1.22 or later,
+and Python 3.12. Run from this checkout.
 
-The previous [replicated design](REPLICA.md) remains a comparison.
+```sh
+cargo build --locked --no-default-features --bin post --example streams
+(cd go && go build -o ../target/debug/streams ./streams)
+export PATH="$PWD/target/debug:$PATH"
+python3 lab/streams.py
+python3 lab/direct.py 1
+python3 lab/outcomes.py
+```
+
+The [first example](lab/streams.py) connects a shared reader to production
+and staging. Both owners publish changes. Go and Rust read the current
+value, follow updates and run two-way sessions. The second test starts
+two, three and ten real nodes. It kills the entry, issues commands to a
+survivor, revokes a reader and restarts the missing machine. The last
+test looks for mistakes in when a caller may retire a resource.
+
+## Start a network
+
+Generate each key where it will live. Only exchange the public output.
+Here all the machines happen to be on one computer. Use free UDP ports.
+
+```sh
+d=$(mktemp -d)
+admin=$(post key "$d/cli")
+a=$(post key "$d/a")
+b=$(post key "$d/b")
+post invite "$d/cli" a "$a" 127.0.0.1:44001 machine b "$b" 127.0.0.1:44002 machine > "$d/a/invite"
+post serve "$d/a" & a_pid=$!
+post join "$d/b" "$admin" "$a" 127.0.0.1:44001
+post serve "$d/b" & b_pid=$!
+streams "$d/b" host blue & app_pid=$!
+```
+
+The first machine gets the signed invitation. Later machines need the
+administrator's public key and one contact. They must already appear in
+the signed list. Give another device the role `reader` for inspection only.
+
+```sh
+target/debug/examples/streams "$d/cli" a b inspect
+kill "$a_pid"
+printf 'green\n' | target/debug/examples/streams "$d/cli" b b session
+post visit "$d/cli" b & visit_pid=$!
+while [ ! -S "$d/cli/dial.sock" ]; do sleep .05; done
+streams "$d/cli" b inspect
+kill "$visit_pid" "$app_pid" "$b_pid"
+```
+
+## Write a command
+
+Here is a complete request once you have the directory. Rust embeds the
+endpoint. Go starts the same Rust code for the life of the command.
+Put `post` on PATH. Use one visit per directory at a time.
+
+```rust
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use waypost::direct::Session;
+
+async fn inspect(dir: &std::path::Path) -> anyhow::Result<String> {
+    let net = Session::visit(dir, "a").await?;
+    println!("{:?}", net.names());
+    let mut b = net.dial("b").await?;
+    b.write_all(b"inspect\n").await?;
+    Ok(BufReader::new(b).lines().next_line().await?
+        .ok_or_else(|| anyhow::anyhow!("no reply"))?)
+}
+```
+
+```go
+// Imports: bufio, context, io, waypost.local/sdk (package waypost).
+func inspect(ctx context.Context, dir string) (string, error) {
+    visit, err := waypost.Visit(ctx, dir, "a")
+    if err != nil { return "", err }
+    defer visit.Close()
+    b, err := waypost.Dial(ctx, dir, "b")
+    if err != nil { return "", err }
+    defer b.Close()
+    if _, err := io.WriteString(b, "inspect\n"); err != nil { return "", err }
+    return bufio.NewReader(b).ReadString('\n')
+}
+```
+
+[Go host and client](go/streams/main.go) and [Rust client](examples/streams.rs)
+show the other two operations. Send `watch` to get the current value and
+a stream of changes, or `session` to send lines and read their replies.
+Those words belong to this example. You can use HTTP, gRPC or your own
+bytes. Stream files with `io.Copy` or `tokio::io::copy`. Verify the expected
+digest at the destination. A stream alone has no content cache.
+
+## Predict a failure
+
+- The destination sends operator streams to `operator.sock` and member
+  streams to `read.sock`. Keep both sockets private. Expose only selected
+  data on the read socket. A forwarder gets its own permissions.
+- Repeat `post invite` with the complete remaining list to remove a key.
+  Visit a survivor to distribute the signed update. New streams follow
+  the newest list the destination has seen. Open streams can survive.
+  A disconnected machine can still accept an old grant.
+- A missed update is fine for a current-value watch. Reconnect and read
+  the snapshot first. For an interrupted command, inspect the effect.
+  The library never repeats a command on your behalf.
+- For a destructive step, collect the required names first. Ask each
+  destination to install, persist and verify the outcome before replying.
+  Keep both versions on any error. Retry the same change after inspection.
+
+See [architecture and evidence](ARCHITECTURE.md) for what we deleted,
+where direct streams fall short and the [earlier replica](REPLICA.md).

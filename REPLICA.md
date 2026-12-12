@@ -93,5 +93,5 @@ In Rust, use Tokio timeouts around waits. Go uses contexts. Keep the key and
 database together. Give each environment its own keys and topic names.
 The local socket grants the machine's authority to whoever can open it.
 
-Read [architecture and limits](ARCHITECTURE.md) and [the measurements](lab/README.md)
+Read [architecture and limits](REPLICATION.md) and [the measurements](lab/README.md)
 before trying a larger network. Use disposable state only.

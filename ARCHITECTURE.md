@@ -1,119 +1,137 @@
-# What needs coordination?
+# A directory and an open stream
 
-A user chooses when to run a command. A host runs it and returns the result.
-Docker knows whether a container is running. The host keeps its spec.
-Readers need a recent picture and a reason to look again. Only the reader
-knows whether it installed a change.
+The caller chooses a machine. The machine owns the answer. The only fact
+all participants must agree on eventually is which keys the administrator
+admitted. The direct experiment stores one signed address book and one
+private key per directory. It has no application database.
 
-That leaves two kinds of communication.
+## What crossed the boundary
 
-1. Ask the owner directly for work or a fresh answer. Keep the applications'
-   existing command and streaming transports for Docker, logs, cancellation
-   and operator authorization. A lost reply means inspect again before retry.
-2. Publish what happened. A reader can publish its own answer. A wait is a
-   local test over these signed answers. There is no distributed job queue,
-   deployment lock, leader, global version or separately stored expectation.
+One administrator key signs complete lists in sequence. A name resolves
+to a key, a direct address and one of two roles. The key on the authenticated
+connection determines the local socket. New streams recheck membership.
+The CLI pins the administrator and visits an entry. It reuses that
+connection and lazily opens at most one cached link per other destination.
+Losing the entry affects only calls to that machine after introduction.
+The client opens a fresh link on a later call once Iroh notices a closure.
+There is no replay of failed work.
 
-The network can lose either member of a pair and the survivor can still read,
-publish and handle local commands. A destructive action requiring the missing
-member's confirmation must wait. The operator can choose a different change.
-Unreachability alone never removes a required reader.
+The [Rust implementation](src/direct.rs) uses one ALPN. A stream begins
+with one byte for directory exchange or application traffic. The latter
+carries arbitrary bytes under QUIC flow control. A directory request can
+carry a newer signed list. The recipient returns its current list after
+checking membership. A higher revision prevents replay of a removed
+grant. It orders membership edits only. Keep the signing key and latest
+list together. Rolling both back or using two administrative copies breaks
+that assumption.
 
-## From publication to installation
+Each server accepts connections and introduces itself on startup and on
+changes. Each introduction contacts every other machine once. This can
+cost N times N minus one dials at startup. There is one task per incoming
+connection and stream, plus a temporary task per introduction. An offline
+machine learns a newer list on restart or another exchange. Healing a
+silent partition alone does not trigger an exchange. A revocation does
+not retract bytes, terminate an existing stream or instantly reach an
+isolated partition. Addresses are fixed IPv4 in the labs. There is no
+resource admission control, key rotation or secure bootstrap channel.
 
-[Node](src/lib.rs) keeps the latest signed value per owner and topic.
-A receipt occupies the reader's own slot and includes a digest of the full
-change, including the version and reader list. Repeating the same payload
-creates a fresh change. Old receipts cannot satisfy it. A superseded wait
-fails. Simultaneous operators and automatic failover are outside this model.
+[Go](go/dial.go) owns a temporary Rust child during a visit. Closing the
+parent pipe ends the child. The local protocol sends a destination line
+and gets a status line before switching to raw bytes. This keeps Go free
+of a second Iroh implementation, runtime callbacks and cross-language
+memory ownership. It costs a binary, Unix sockets, local copying, a process
+and one visit per directory. The host can run the same process next to an
+ordinary Unix listener. Both sockets trust their local filesystem.
+Cross-compilation, installation and upgrades remain untested.
 
-A SQLite commit precedes notification. An in-memory map serves snapshots.
-A watch subscribes before looking so it cannot miss a concurrent update.
-The current change itself stores the expectation. Restart with the same key
-and database. Never restore just one, clone a writer or reuse a retired key.
-SQLite replaces old rows. Empty values preserve the version that prevents
-stale replay. There is no event history or guarantee of erasing old bytes.
+## Which state survives?
 
-[Transport](src/transport.rs) uses one Iroh endpoint per process. Neighbours
-exchange version lists on connection, then send only newer whole values.
-A bounded local queue wakes senders. A lagged sender reconnects and compares
-again. A neighbour can relay a signed value while its owner is offline.
-Verification uses the origin key. Forwarding grants no signing authority.
+A direct call answers a live question or fails. A subscription asks once
+for the current value and follows that same stream. A reconnect starts with
+the current value again. Each publisher serves only its own view. The
+example reader can see everything on the selected read socket. Give each
+environment its own administrator and identities. The same read key can
+appear in both. The example uses two visits and a dedicated public
+projection in each. It does not filter fields on behalf of applications.
 
-Omit `dial` to derive neighbours for each topic from sorted names. Up to six
-members connect pairwise. Larger groups dial their successor and one member
-about a square root of the group away. Results are combined across topics.
-This is a fixed graph. Multiple failures can split it. A direct peer list
-describes transport sessions, never workload health or global membership.
+A Hub can keep the last value with its own timestamp, follow changes and
+inspect a machine using that same connection. Presence is advisory.
+The examples exercise live inspection and watches. They do not implement
+a persistent offline Hub cache or outbound-only reverse dialing.
 
-## Administration
+Only an owner can say it finished applying a change. Use the actual reply
+from the responsible service. If the reply goes missing, inspect and
+repeat the same idempotent request. A watch is sufficient for an ongoing
+condition. If consumers must act after the command leaves and the owner
+disappears, keep the [signed snapshot experiment](REPLICATION.md). It
+retains a last known value, transitive recovery and offline reads. It also
+requires SQLite, inventory exchange, subscriptions and reconnect tasks.
+The two implementations are separate experiments. They do not share
+a running endpoint.
 
-Run `waypost init DIR` once per identity. It prints a public key. An operator
-distributes matching directories of names, keys, addresses and topic grants.
-Write `DIR/network.json` for each participant, changing the local name.
+[The direct model](lab/outcomes.py) explores 30 states for one replacement
+and two required readers. Failed delivery and rejected application can
+leave state unchanged. A CLI restart loses every reply. A proxy restart
+reloads its saved state. The model finds counterexamples for an early
+reply, one missing reply and a conflicting delayed write. The safe case
+assumes all retries target the same replacement and nobody else rewrites
+a proxy. Do not start a different replacement while a previous command
+could still apply a conflicting route. No generation or lease protects
+that case. The model says nothing about future health or drain time.
 
-```json
-{
-  "name": "east",
-  "members": {
-    "cli": {"key":"CLI_PUBLIC_KEY","addr":"127.0.0.1:38001","topics":["prod.web"]},
-    "east":{"key":"EAST_PUBLIC_KEY","addr":"127.0.0.1:38002","topics":["prod.web"]}
-  },
-  "writers":{"prod.web":"cli"}
-}
-```
+## What Iroh removes
 
-Use `waypost serve DIR` for the Go socket at `DIR/node.sock` or open the
-directory directly in Rust. Only one process can own the directory.
-For a shared reader grant both prod.web and stage.web, with separate
-operator keys. Ordinary topics allow each member to report its own value.
-Pinned topics accept changes from the designated writer and receipts from
-their readers. The operator decides which readers count. The library cannot
-discover who serves a site or prove a reader told the truth.
+- [Connections](https://docs.rs/iroh/1.2.0/iroh/endpoint/struct.Connection.html)
+  supply authenticated identity, concurrent streams, datagrams and path
+  events. A datagram cannot establish application success. Streaming logs,
+  sending content and calling a service all use the same byte stream here.
+  The Minimal preset disables public relays and discovery. NAT traversal,
+  migration and relay fallback have no evidence in this lab.
+- [Tickets](https://docs.rs/iroh-tickets/latest/iroh_tickets/endpoint/struct.EndpointTicket.html)
+  describe contact information. They do not grant administrative authority.
+  A signed roster binds names, permissions and removal to one issuer.
+  [irpc](https://github.com/n0-computer/irpc) offers typed Rust requests
+  and delegation examples. Our Go client already speaks HTTP and gRPC.
+  Another schema would need an adapter there.
+- [Gossip](https://github.com/n0-computer/iroh-gossip) offers topic
+  broadcast. It would still need a snapshot source after a missed message.
+  [Docs](https://github.com/n0-computer/iroh-docs) reconciles entries and
+  [Blobs](https://github.com/n0-computer/iroh-blobs) verifies ranges.
+  The separate Uncloud experiments found metadata without content and
+  successful partial layer recovery. They did not demonstrate that a
+  second content store pays for itself. Protocol handlers can share an
+  endpoint. Different negotiated ALPNs require distinct connections.
 
-Provisioning is manual. Update grants out of band and restart. A partitioned
-peer retains its last grants and previously shared data. Freeze the reader
-set through a cutover. Removing a reader while a change requires it can
-invalidate the saved change on reopen. There is no instant revocation, online
-key rotation, subnet allocator or shared certificate lock. Use distinct keys
-per environment and globally distinct topic names. Metadata is provisioned
-to every member in the file. Only payload replication is scoped.
+## What the timer measured
 
-## Complexity budget
+[Raw samples](lab/direct) cover five alternating runs of each variant
+with 2, 3 and 10 machines. Each run verifies a 256-byte random request
+and 257-byte reply 50 times after killing the entry. Two more Rust
+processes act as operator and reader. Python provides the echo application.
+The visitor stays up for all 50 commands. These debug builds measure the
+cost of one protocol decision. They do not predict production throughput.
 
-Five application operations cover observations and confirmations. Two
-diagnostics expose identity and direct peers. The protocol has two frame
-shapes, an inventory and a signed record. The record distinguishes a value
-from a receipt. A local key, a directory and one SQLite table persist.
-Configuration requires a name and a member list with each member's
-key/address/topic list. Writers and explicit dial lists are optional.
+On three machines, adding a separate remote stream-open response took
+44.14 ms per request (43.72 to 44.92 across five run medians) with 10 ms
+of delay each way and 0.1% packet loss. Sending immediately took 22.67 ms
+(22.23 to 23.90). The difference tracks the extra round trip. On loopback
+the same medians were 2.16 and 1.47 ms. A failed open can now show up as
+EOF on the first read. Require a complete application reply.
 
-One accept loop, one reconnect loop per outgoing edge and a bidirectional
-exchange per live connection run in the background. The Go service adds a
-socket listener and one task per pending call. Uncloud still mirrors profiles
-and inventories in its local store, with two senders, two subscriptions per
-configured peer and one presence watcher. Hub retains a separate endpoint.
+The delayed three-machine direct runs took a median 225 ms from launch
+through first command and 199 ms for a returning process to learn a removal
+and answer. Fifty calls sent 47,648 loopback bytes at the median. Combined
+RSS was 111.6 MB, counting shared pages repeatedly. CPU was 190 ms per 50
+calls. Idle CPU fell below the tick resolution over one second. Ten nodes
+used 319 MB and 60 ms of idle CPU. Results include endpoint setup traffic
+that overlaps the sample. Counters come from the isolated network's
+/proc/net/dev. The original host sysfs counters undercounted payload,
+so we discarded them. Disk, path changes and actual live link counts
+were not instrumented. The older 100 and 1,000 process results apply
+only to the [replica](lab/README.md).
 
-Callers handle five failure cases. Missing data, stale data, unavailable
-targets, failed application and an uncertain result after cancellation.
-They must inspect actual resources, select readers, serialize installation,
-save and verify configuration, and decide whether to resume or replace work.
-The service is experimental. Disk commits run synchronously. A failed
-sidecar can stop Uncloud's controller. An inventory or signed frame above
-4 MiB cannot travel. Addresses must be reachable directly. No relay or
-automatic enrollment was tested.
-
-## What we left out
-
-A second gossip path duplicates the stream's wakeup and still needs repair.
-The earlier Docs and Blobs experiment reconciled metadata before all content
-was available. Keeping small values inline avoids a separate fetch lifecycle.
-Large artifacts belong in a content store. Docker's own layer reuse won the
-earlier warm image trial. A second blob cache would still need to coordinate
-Docker import, authorization and garbage collection.
-
-Uncloud retains WireGuard, gRPC and its local settings. Ployz keeps its
-management proof and route compiler. Both experiments use the same Rust
-receipt implementation. Ployz's dedicated reader serves one HTTP hostname.
-Its default daemon still depends on Corrosion for other responsibilities.
-Neither project has a complete migration or installation path.
+To repeat, build commit 6392717 in a separate clone and save its post
+binary. Build 91ef42e in the main clone with cargo build --locked --bin post.
+Run the current [lab/direct.sh](lab/direct.sh) with the saved binary as
+its argument and 91ef42e at target/debug/post. Use Linux with sudo,
+iproute2, Python 3 and a private network namespace per sample.
