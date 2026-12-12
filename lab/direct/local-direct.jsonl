@@ -1,0 +1,15 @@
+{"machines": 2, "start_first_ms": 152.17, "return_ms": 107.99, "median_ms": 1.444, "max_ms": 5.776, "commands": 50, "rss_bytes": 83021824, "tx_bytes": 46466, "idle_cpu_ms": 0.0, "active_cpu_ms": 100.0}
+{"machines": 3, "start_first_ms": 152.71, "return_ms": 140.27, "median_ms": 1.473, "max_ms": 3.337, "commands": 50, "rss_bytes": 111710208, "tx_bytes": 45838, "idle_cpu_ms": 10.0, "active_cpu_ms": 100.0}
+{"machines": 10, "start_first_ms": 552.1, "return_ms": 371.21, "median_ms": 1.539, "max_ms": 4.662, "commands": 50, "rss_bytes": 318959616, "tx_bytes": 45430, "idle_cpu_ms": 60.0, "active_cpu_ms": 100.0}
+{"machines": 2, "start_first_ms": 149.32, "return_ms": 123.33, "median_ms": 1.537, "max_ms": 5.281, "commands": 50, "rss_bytes": 83255296, "tx_bytes": 46259, "idle_cpu_ms": 0.0, "active_cpu_ms": 110.0}
+{"machines": 3, "start_first_ms": 179.55, "return_ms": 150.02, "median_ms": 1.572, "max_ms": 5.064, "commands": 50, "rss_bytes": 111800320, "tx_bytes": 44554, "idle_cpu_ms": 10.0, "active_cpu_ms": 100.0}
+{"machines": 10, "start_first_ms": 521.62, "return_ms": 439.83, "median_ms": 1.259, "max_ms": 3.263, "commands": 50, "rss_bytes": 317939712, "tx_bytes": 46523, "idle_cpu_ms": 30.0, "active_cpu_ms": 100.0}
+{"machines": 2, "start_first_ms": 119.94, "return_ms": 119.98, "median_ms": 1.529, "max_ms": 3.65, "commands": 50, "rss_bytes": 83189760, "tx_bytes": 46542, "idle_cpu_ms": 0.0, "active_cpu_ms": 110.0}
+{"machines": 3, "start_first_ms": 202.89, "return_ms": 160.03, "median_ms": 1.306, "max_ms": 5.25, "commands": 50, "rss_bytes": 112009216, "tx_bytes": 44584, "idle_cpu_ms": 0.0, "active_cpu_ms": 100.0}
+{"machines": 10, "start_first_ms": 437.94, "return_ms": 401.49, "median_ms": 1.823, "max_ms": 7.056, "commands": 50, "rss_bytes": 317607936, "tx_bytes": 44819, "idle_cpu_ms": 40.0, "active_cpu_ms": 110.0}
+{"machines": 2, "start_first_ms": 157.69, "return_ms": 114.86, "median_ms": 2.385, "max_ms": 3.105, "commands": 50, "rss_bytes": 83623936, "tx_bytes": 46196, "idle_cpu_ms": 0.0, "active_cpu_ms": 160.0}
+{"machines": 3, "start_first_ms": 1111.59, "return_ms": 133.37, "median_ms": 1.471, "max_ms": 2.775, "commands": 50, "rss_bytes": 111652864, "tx_bytes": 45325, "idle_cpu_ms": 0.0, "active_cpu_ms": 110.0}
+{"machines": 10, "start_first_ms": 531.58, "return_ms": 477.98, "median_ms": 2.288, "max_ms": 3.869, "commands": 50, "rss_bytes": 319729664, "tx_bytes": 45783, "idle_cpu_ms": 50.0, "active_cpu_ms": 150.0}
+{"machines": 2, "start_first_ms": 163.98, "return_ms": 106.63, "median_ms": 1.585, "max_ms": 2.658, "commands": 50, "rss_bytes": 84008960, "tx_bytes": 45526, "idle_cpu_ms": 0.0, "active_cpu_ms": 110.0}
+{"machines": 3, "start_first_ms": 160.77, "return_ms": 146.38, "median_ms": 1.244, "max_ms": 2.37, "commands": 50, "rss_bytes": 111722496, "tx_bytes": 44912, "idle_cpu_ms": 0.0, "active_cpu_ms": 100.0}
+{"machines": 10, "start_first_ms": 1147.62, "return_ms": 449.14, "median_ms": 1.476, "max_ms": 5.307, "commands": 50, "rss_bytes": 317607936, "tx_bytes": 44946, "idle_cpu_ms": 0.0, "active_cpu_ms": 120.0}
