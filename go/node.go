@@ -13,11 +13,10 @@ type Node struct{ socket string }
 func Open(socket string) *Node { return &Node{socket} }
 
 type Change struct {
-	Owner    string   `json:"owner"`
-	Name     string   `json:"name"`
-	Version  uint64   `json:"version"`
-	Value    string   `json:"value"`
-	Required []string `json:"required"`
+	Owner   string `json:"owner"`
+	Name    string `json:"name"`
+	Version uint64 `json:"version"`
+	Value   string `json:"value"`
 }
 type request map[string]any
 
@@ -50,8 +49,8 @@ func (n *Node) call(ctx context.Context, req request, out any) error {
 	}
 	return json.Unmarshal(reply.Result, out)
 }
-func (n *Node) Publish(ctx context.Context, name, value string, required ...string) (c Change, err error) {
-	err = n.call(ctx, request{"op": "publish", "name": name, "value": value, "required": append([]string{}, required...)}, &c)
+func (n *Node) Publish(ctx context.Context, name, value string) (c Change, err error) {
+	err = n.call(ctx, request{"op": "publish", "name": name, "value": value}, &c)
 	return
 }
 func (n *Node) Snapshot(ctx context.Context, owner, name string) (c *Change, err error) {
@@ -62,13 +61,6 @@ func (n *Node) Next(ctx context.Context, owner, name string, after uint64) (c Ch
 	err = n.call(ctx, request{"op": "next", "owner": owner, "name": name, "after": after}, &c)
 	return
 }
-func (n *Node) Applied(ctx context.Context, c Change) error {
-	return n.call(ctx, request{"op": "applied", "change": c}, nil)
-}
-func (n *Node) Wait(ctx context.Context, c Change) error {
-	return n.call(ctx, request{"op": "wait", "change": c}, nil)
-}
-
 func (n *Node) Identity(ctx context.Context) (id string, err error) {
 	err = n.call(ctx, request{"op": "identity"}, &id)
 	return
@@ -78,4 +70,21 @@ func (n *Node) Identity(ctx context.Context) (id string, err error) {
 func (n *Node) Peers(ctx context.Context, previous []string) (peers []string, err error) {
 	err = n.call(ctx, request{"op": "peers", "previous": previous}, &peers)
 	return
+}
+
+// Directory returns admitted machine names other than this machine.
+func (n *Node) Directory(ctx context.Context) (names []string, err error) {
+	err = n.call(ctx, request{"op": "directory"}, &names)
+	return
+}
+
+// Changes returns the current membership and observations newer than known.
+// It waits when both are unchanged. Include absent observations at version zero.
+func (n *Node) Changes(ctx context.Context, name string, known map[string]uint64) ([]string, []Change, error) {
+	var result struct {
+		Members []string
+		Changes []Change
+	}
+	err := n.call(ctx, request{"op": "changes", "name": name, "known": known}, &result)
+	return result.Members, result.Changes, err
 }

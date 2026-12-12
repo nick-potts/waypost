@@ -1,3 +1,5 @@
+#[path = "../local.rs"]
+mod local;
 use anyhow::{Context, Result};
 use std::{path::Path, sync::Arc};
 use tokio::{
@@ -38,7 +40,7 @@ async fn main() -> Result<()> {
         "join" if args.len() == 5 => {
             direct::join(dir, args[2].parse()?, args[3].parse()?, args[4].parse()?).await?
         }
-        "serve" => direct::serve(dir).await?,
+        "serve" => local::serve(dir).await?,
         "visit" => {
             let sock = dir.join("dial.sock");
             if sock.exists() {

@@ -7,23 +7,10 @@ publish = false
 [dependencies]
 iroh = { version = "=1.2.0", default-features = false, features = ["tls-ring"] }
 tokio = { version = "1", features = ["macros","rt-multi-thread","sync","io-util","io-std","net","time"] }
-rusqlite = {optional=true,version="0.40.2",features=["bundled"]}
+rusqlite = {version="0.40.2",features=["bundled"]}
 anyhow = "1"
 serde = {version="1",features=["derive"]}
 serde_json = "1"
-blake3 = {version="1",optional=true}
 
 [profile.dev]
 debug = 0
-
-[features]
-default = ["replica"]
-replica = ["dep:rusqlite", "dep:blake3"]
-
-[[bin]]
-name = "waypost"
-required-features = ["replica"]
-
-[[example]]
-name = "reader"
-required-features = ["replica"]

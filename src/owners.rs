@@ -1,0 +1,382 @@
+use crate::direct::{self, PROTOCOL, Server};
+use anyhow::{Context, Result, ensure};
+use iroh::{
+    Endpoint, EndpointAddr, EndpointId, SecretKey,
+    endpoint::{Connection, RecvStream, SendStream},
+};
+use rusqlite::{Connection as Db, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::SocketAddr,
+    path::Path,
+    sync::{Arc, Mutex, Weak},
+    time::Duration,
+};
+use tokio::sync::watch;
+
+type Peers = BTreeMap<String, (EndpointId, SocketAddr)>;
+const MAX: usize = 4 << 20;
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Change {
+    pub owner: String,
+    pub name: String,
+    pub version: u64,
+    pub value: String,
+}
+struct Inner {
+    name: String,
+    server: Option<Arc<Server>>,
+    ep: Endpoint,
+    db: Mutex<Db>,
+    members: watch::Sender<Peers>,
+    live: watch::Sender<BTreeSet<String>>,
+    updates: watch::Sender<()>,
+    local: watch::Sender<()>,
+}
+#[derive(Clone)]
+pub struct Node(Arc<Inner>);
+
+impl Node {
+    pub async fn open(dir: &Path) -> Result<Self> {
+        let (name, key, addr, server) = Server::load(dir)?;
+        Self::start(dir, &name, key, addr, Some(server)).await
+    }
+    pub async fn bind(dir: &Path, name: &str, key: SecretKey, addr: SocketAddr) -> Result<Self> {
+        Self::start(dir, name, key, addr, None).await
+    }
+    async fn start(
+        dir: &Path,
+        name: &str,
+        key: SecretKey,
+        addr: SocketAddr,
+        server: Option<Arc<Server>>,
+    ) -> Result<Self> {
+        std::fs::create_dir_all(dir)?;
+        let ep = direct::endpoint(key, addr).await?;
+        let db = Db::open(dir.join("owners.db"))?;
+        db.execute_batch("PRAGMA journal_mode=WAL;CREATE TABLE IF NOT EXISTS latest(owner TEXT, topic TEXT, seq INTEGER, value TEXT, PRIMARY KEY(owner,topic)); CREATE INDEX IF NOT EXISTS cursor ON latest(owner,seq)")?;
+        let node = Self(Arc::new(Inner {
+            name: name.into(),
+            server: server.clone(),
+            ep: ep.clone(),
+            db: Mutex::new(db),
+            members: watch::channel(Peers::new()).0,
+            live: watch::channel(BTreeSet::new()).0,
+            updates: watch::channel(()).0,
+            local: watch::channel(()).0,
+        }));
+        if let Some(s) = server.as_ref() {
+            node.set_peers(s.members())?;
+            let weak = Arc::downgrade(&node.0);
+            let s = s.clone();
+            tokio::spawn(async move {
+                s.introduce(ep, move |peers| {
+                    if let Some(inner) = weak.upgrade() {
+                        let _ = Node(inner).set_peers(peers);
+                    }
+                })
+                .await
+            });
+        }
+        let weak = Arc::downgrade(&node.0);
+        let ep = node.0.ep.clone();
+        let mut stop = node.0.members.subscribe();
+        tokio::spawn(async move {
+            loop {
+                let incoming = tokio::select! {
+                    r=stop.changed()=>{if r.is_err(){ep.close().await;return} continue},
+                    incoming=ep.accept()=>incoming,
+                };
+                let Some(incoming) = incoming else { return };
+                let weak = weak.clone();
+                let server = server.clone();
+                tokio::spawn(async move {
+                    let Ok(conn) = incoming.await else { return };
+                    while let Ok((tx, mut rx)) = conn.accept_bi().await {
+                        let weak = weak.clone();
+                        let server = server.clone();
+                        let peer = conn.remote_id();
+                        tokio::spawn(async move {
+                            let mut op = [0];
+                            if rx.read_exact(&mut op).await.is_err() {
+                                return;
+                            }
+                            if op == [2] {
+                                let _ = serve_owner(weak, peer, tx, rx).await;
+                            } else if let Some(s) = server {
+                                let _ = s.handle(op, peer, tx, rx).await;
+                            }
+                        });
+                    }
+                });
+            }
+        });
+        Ok(node)
+    }
+    pub fn name(&self) -> &str {
+        &self.0.name
+    }
+    pub fn set_peers(&self, mut peers: Peers) -> Result<()> {
+        peers.remove(self.name());
+        let mut ids = BTreeSet::from([self.0.ep.id()]);
+        ensure!(
+            peers.values().all(|(id, _)| ids.insert(*id)),
+            "duplicate endpoint"
+        );
+        let changed = self.0.members.send_if_modified(|current| {
+            if *current == peers {
+                false
+            } else {
+                *current = peers.clone();
+                true
+            }
+        });
+        if !changed {
+            return Ok(());
+        }
+        self.0.live.send_replace(BTreeSet::new());
+        self.0.updates.send_replace(());
+        self.0.local.send_replace(());
+        for (name, (id, addr)) in peers {
+            let mut changes = self.0.members.subscribe();
+            let weak = Arc::downgrade(&self.0);
+            let ep = self.0.ep.clone();
+            tokio::spawn(async move {
+                let follow = async {
+                    loop {
+                        let _ = receive(&weak, &ep, &name, id, addr).await;
+                        if let Some(n) = weak.upgrade() {
+                            n.live.send_if_modified(|p| p.remove(&name));
+                        } else {
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                    }
+                };
+                tokio::select! {_=changes.changed()=>{},_=follow=>{}}
+            });
+        }
+        Ok(())
+    }
+    pub async fn directory(&self, previous: Option<Vec<String>>) -> Vec<String> {
+        let mut rx = self.0.members.subscribe();
+        loop {
+            let names = rx.borrow_and_update().keys().cloned().collect();
+            if previous.as_ref() != Some(&names) {
+                return names;
+            }
+            rx.changed().await.unwrap();
+        }
+    }
+    pub async fn peers(&self, previous: Option<Vec<String>>) -> Vec<String> {
+        let mut rx = self.0.live.subscribe();
+        loop {
+            let names = rx.borrow_and_update().iter().cloned().collect();
+            if previous.as_ref() != Some(&names) {
+                return names;
+            }
+            rx.changed().await.unwrap();
+        }
+    }
+    pub fn publish(&self, name: &str, value: &str) -> Result<Change> {
+        let db = self.0.db.lock().unwrap();
+        let key = self.0.ep.id();
+        let c = Change {
+            owner: self.name().into(),
+            name: name.into(),
+            version: cursor(&db, key)? + 1,
+            value: value.into(),
+        };
+        ensure!(serde_json::to_vec(&c)?.len() <= MAX, "oversize");
+        save(&db, key, &c)?;
+        self.0.updates.send_replace(());
+        self.0.local.send_replace(());
+        Ok(c)
+    }
+    pub fn snapshot(&self, owner: &str, name: &str) -> Result<Option<Change>> {
+        let key = if owner == self.name() {
+            self.0.ep.id()
+        } else {
+            self.0
+                .members
+                .borrow()
+                .get(owner)
+                .context("not a member")?
+                .0
+        };
+        Ok(self
+            .0
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT seq,value FROM latest WHERE owner=? AND topic=?",
+                (key.to_string(), name),
+                |r| {
+                    Ok(Change {
+                        owner: owner.into(),
+                        name: name.into(),
+                        version: r.get::<_, i64>(0)? as u64,
+                        value: r.get(1)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+    /// One local read for all changed owners. Subscribe before checking
+    /// snapshots so writes during a read wake the next iteration.
+    pub async fn changes(
+        &self,
+        topic: &str,
+        known: &BTreeMap<String, u64>,
+    ) -> Result<(Vec<String>, Vec<Change>)> {
+        let mut updates = self.0.updates.subscribe();
+        loop {
+            {
+                let peers = self.0.members.borrow();
+                let db = self.0.db.lock().unwrap();
+                let mut query = db.prepare_cached(
+                    "SELECT seq,value FROM latest WHERE owner=? AND topic=? AND seq>?",
+                )?;
+                let mut rows = Vec::new();
+                for (owner, (id, _)) in peers.iter() {
+                    let after = known.get(owner).copied().unwrap_or_default();
+                    if let Some(change) = query
+                        .query_row((id.to_string(), topic, i64::try_from(after)?), |r| {
+                            Ok(Change {
+                                owner: owner.clone(),
+                                name: topic.into(),
+                                version: r.get::<_, i64>(0)? as u64,
+                                value: r.get(1)?,
+                            })
+                        })
+                        .optional()?
+                    {
+                        rows.push(change)
+                    }
+                }
+                if !rows.is_empty() || !known.keys().eq(peers.keys()) {
+                    return Ok((peers.keys().cloned().collect(), rows));
+                }
+            }
+            updates.changed().await?;
+        }
+    }
+
+    pub async fn next(&self, owner: &str, name: &str, after: u64) -> Result<Change> {
+        let mut rx = self.0.updates.subscribe();
+        loop {
+            if let Some(c) = self.snapshot(owner, name)?
+                && c.version > after
+            {
+                return Ok(c);
+            }
+            rx.changed().await?;
+        }
+    }
+}
+fn cursor(db: &Db, id: EndpointId) -> Result<u64> {
+    Ok(db.query_row(
+        "SELECT coalesce(max(seq),0) FROM latest WHERE owner=?",
+        [id.to_string()],
+        |r| Ok(r.get::<_, i64>(0)? as u64),
+    )?)
+}
+fn save(db: &Db, id: EndpointId, c: &Change) -> Result<()> {
+    db.execute(
+        "INSERT OR REPLACE INTO latest VALUES(?,?,?,?)",
+        (id.to_string(), &c.name, i64::try_from(c.version)?, &c.value),
+    )?;
+    Ok(())
+}
+fn current(weak: &Weak<Inner>) -> Result<Arc<Inner>> {
+    weak.upgrade().context("closed")
+}
+async fn serve_owner(
+    weak: Weak<Inner>,
+    id: EndpointId,
+    mut tx: SendStream,
+    mut rx: RecvStream,
+) -> Result<()> {
+    let mut updates = current(&weak)?.local.subscribe();
+    let mut buf = [0; 8];
+    rx.read_exact(&mut buf).await?;
+    let mut after = u64::from_be_bytes(buf);
+    loop {
+        let row = {
+            let n = current(&weak)?;
+            ensure!(
+                n.members.borrow().values().any(|(key, _)| *key == id),
+                "not admitted"
+            );
+            let db = n.db.lock().unwrap();
+            db.query_row(
+                "SELECT topic,seq,value FROM latest WHERE owner=? AND seq>? ORDER BY seq LIMIT 1",
+                (n.ep.id().to_string(), i64::try_from(after)?),
+                |r| {
+                    Ok(Change {
+                        owner: n.name.clone(),
+                        name: r.get(0)?,
+                        version: r.get::<_, i64>(1)? as u64,
+                        value: r.get(2)?,
+                    })
+                },
+            )
+            .optional()?
+        };
+        if let Some(c) = row {
+            let bytes = serde_json::to_vec(&c)?;
+            tx.write_all(&(bytes.len() as u32).to_be_bytes()).await?;
+            tx.write_all(&bytes).await?;
+            after = c.version;
+        } else {
+            tx.write_all(&[0; 4]).await?;
+            tokio::select! {r=updates.changed()=>r?,_=tx.stopped()=>return Ok(())}
+        }
+    }
+}
+async fn receive(
+    weak: &Weak<Inner>,
+    ep: &Endpoint,
+    name: &str,
+    id: EndpointId,
+    addr: SocketAddr,
+) -> Result<()> {
+    let conn: Connection = ep
+        .connect(EndpointAddr::new(id).with_ip_addr(addr), PROTOCOL)
+        .await?;
+    if let Some(server) = current(weak)?.server.clone() {
+        server.refresh(&conn).await?;
+    }
+    let (mut tx, mut rx) = conn.open_bi().await?;
+    let mut after = cursor(&current(weak)?.db.lock().unwrap(), id)?;
+    tx.write_all(&[2]).await?;
+    tx.write_all(&after.to_be_bytes()).await?;
+    tx.finish()?;
+    loop {
+        let mut size = [0; 4];
+        rx.read_exact(&mut size).await?;
+        let size = u32::from_be_bytes(size) as usize;
+        if size == 0 {
+            let n = current(weak)?;
+            let roster = n.members.borrow();
+            ensure!(roster.get(name) == Some(&(id, addr)), "removed");
+            n.live.send_if_modified(|p| p.insert(name.into()));
+            continue;
+        }
+        ensure!(size <= MAX, "oversize");
+        let mut bytes = vec![0; size];
+        rx.read_exact(&mut bytes).await?;
+        let c: Change = serde_json::from_slice(&bytes)?;
+        ensure!(
+            c.owner == name && c.version > after,
+            "unexpected owner or replay"
+        );
+        let n = current(weak)?;
+        ensure!(n.members.borrow().get(name) == Some(&(id, addr)), "removed");
+        save(&n.db.lock().unwrap(), id, &c)?;
+        after = c.version;
+        n.updates.send_replace(());
+    }
+}

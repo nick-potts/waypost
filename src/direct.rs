@@ -22,7 +22,7 @@ use tokio::{
     time::timeout,
 };
 
-const PROTOCOL: &[u8] = b"waypost/direct/1";
+pub(crate) const PROTOCOL: &[u8] = b"waypost/direct/1";
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 #[serde(rename_all = "lowercase")]
 enum Role {
@@ -144,7 +144,7 @@ pub fn invite(dir: &Path, args: &[String]) -> Result<String> {
     i.save(dir)?;
     Ok(serde_json::to_string(&i)?)
 }
-async fn endpoint(sk: SecretKey, bind: SocketAddr) -> Result<Endpoint> {
+pub(crate) async fn endpoint(sk: SecretKey, bind: SocketAddr) -> Result<Endpoint> {
     Ok(Endpoint::builder(presets::Minimal)
         .secret_key(sk)
         .clear_ip_transports()
@@ -266,13 +266,51 @@ impl Session {
         Ok(io::join(rx, tx))
     }
 }
-struct Server {
+pub(crate) struct Server {
     dir: PathBuf,
     book: watch::Sender<Invite>,
     update: std::sync::Mutex<()>,
     id: EndpointId,
 }
 impl Server {
+    pub(crate) fn load(dir: &Path) -> Result<(String, SecretKey, SocketAddr, Arc<Self>)> {
+        let sk = secret(dir)?;
+        let book = Invite::load(dir)?;
+        let id = sk.public();
+        let me = book.directory.machine(id)?;
+        let name = book
+            .directory
+            .members
+            .iter()
+            .find(|(_, m)| m.key == id)
+            .unwrap()
+            .0
+            .clone();
+        Ok((
+            name,
+            sk,
+            me.addr,
+            Arc::new(Self {
+                dir: dir.into(),
+                book: watch::channel(book).0,
+                update: std::sync::Mutex::new(()),
+                id,
+            }),
+        ))
+    }
+    pub(crate) fn members(&self) -> BTreeMap<String, (EndpointId, SocketAddr)> {
+        let b = self.book.borrow();
+        if b.directory.machine(self.id).is_err() {
+            return BTreeMap::new();
+        }
+        b.directory
+            .members
+            .iter()
+            .filter(|(_, m)| m.role == Role::Machine)
+            .map(|(n, m)| (n.clone(), (m.key, m.addr)))
+            .collect()
+    }
+
     fn learn(&self, offered: Invite) -> Result<()> {
         let _guard = self.update.lock().unwrap();
         ensure!(
@@ -285,44 +323,45 @@ impl Server {
         }
         Ok(())
     }
-    // Exchange once at startup and once per actual membership change.
-    async fn introduce(self: Arc<Self>, ep: Endpoint) {
+    pub(crate) async fn refresh(&self, conn: &Connection) -> Result<()> {
+        let book = self.book.borrow().clone();
+        self.learn(exchange(conn, &book).await?)
+    }
+
+    pub(crate) async fn introduce(
+        self: Arc<Self>,
+        ep: Endpoint,
+        refresh: impl Fn(BTreeMap<String, (EndpointId, SocketAddr)>),
+    ) {
         let mut changes = self.book.subscribe();
         loop {
-            let book = changes.borrow_and_update().clone();
-            for m in book
-                .directory
-                .members
-                .values()
-                .filter(|m| m.role == Role::Machine && m.key != self.id)
-            {
-                let addr = EndpointAddr::new(m.key).with_ip_addr(m.addr);
-                let (ep, server, book) = (ep.clone(), self.clone(), book.clone());
+            refresh(self.members());
+            tokio::select! {_=ep.closed()=>break,r=changes.changed()=>if r.is_err(){break}}
+            // A reader-only change doesn't restart the owner subscriptions.
+            for (_, (id, addr)) in self.members() {
+                if id == self.id {
+                    continue;
+                }
+                let (server, ep) = (self.clone(), ep.clone());
                 tokio::spawn(async move {
-                    if let Ok(Ok(conn)) =
-                        timeout(Duration::from_secs(3), ep.connect(addr, PROTOCOL)).await
-                        && let Ok(update) = exchange(&conn, &book).await
+                    if let Ok(conn) = ep
+                        .connect(EndpointAddr::new(id).with_ip_addr(addr), PROTOCOL)
+                        .await
                     {
-                        if let Err(e) = server.learn(update) {
-                            eprintln!("{e}");
-                        }
+                        let _ = server.refresh(&conn).await;
                     }
                 });
-            }
-            if changes.changed().await.is_err() {
-                break;
             }
         }
     }
 
-    async fn handle(
+    pub(crate) async fn handle(
         &self,
+        op: [u8; 1],
         peer: EndpointId,
         mut tx: iroh::endpoint::SendStream,
         mut rx: iroh::endpoint::RecvStream,
     ) -> Result<()> {
-        let mut op = [0];
-        rx.read_exact(&mut op).await?;
         if op == [0] {
             let bytes = rx.read_to_end(1024 * 1024).await?;
             if !bytes.is_empty() {
@@ -348,33 +387,4 @@ impl Server {
         io::copy_bidirectional(&mut io::join(rx, tx), &mut app).await?;
         Ok(())
     }
-}
-pub async fn serve(dir: &Path) -> Result<()> {
-    let sk = secret(dir)?;
-    let book = Invite::load(dir)?;
-    let me = book.directory.machine(sk.public())?;
-    let ep = endpoint(sk, me.addr).await?;
-    let server = Arc::new(Server {
-        dir: dir.into(),
-        book: watch::channel(book).0,
-        update: std::sync::Mutex::new(()),
-        id: ep.id(),
-    });
-    tokio::spawn(server.clone().introduce(ep.clone()));
-    while let Some(incoming) = ep.accept().await {
-        let server = server.clone();
-        tokio::spawn(async move {
-            let Ok(conn) = incoming.await else { return };
-            while let Ok((tx, rx)) = conn.accept_bi().await {
-                let server = server.clone();
-                let peer = conn.remote_id();
-                tokio::spawn(async move {
-                    if let Err(e) = server.handle(peer, tx, rx).await {
-                        eprintln!("{e}")
-                    }
-                });
-            }
-        });
-    }
-    Ok(())
 }

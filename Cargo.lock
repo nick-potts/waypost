@@ -3267,7 +3267,6 @@ name = "waypost"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "blake3",
  "iroh",
  "rusqlite",
  "serde",
