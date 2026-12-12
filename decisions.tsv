@@ -1,0 +1,3 @@
+ts	phase	decision	why	evidence	result
+2026-12-12T04:04:47+00:00	contract	One CLI at a time	No distributed locks are needed for a single operator	README.md	Stale retries still need a version check
+2026-12-12T04:06:12+00:00	transport	Bound QUIC idle detection to four seconds	The remote kill stalled the first withdrawal for over 15 seconds	lab/network.py	Relay and two restart scenarios passed
