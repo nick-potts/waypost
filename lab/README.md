@@ -45,3 +45,44 @@ streams with owners enabled. Each test includes a disconnected entry,
 a visitor, a reader, reader revocation and reconnection. These commands
 run against a byte echo service. Neither variant deploys an application.
 The old replica labs, scripts and results are archived at 19bcc8c.
+
+## Who should reconnect?
+
+The table above describes the two outbound feeds at 26a43e0. Three
+alternatives exchange cursors on the same bidirectional stream. The lower
+endpoint ID dials first. Both ends can publish on the resulting stream.
+Two dials can overlap. A conditional SQLite upsert prevents an older value
+from replacing a newer one. This assumes a durable owner identity and
+counter. Restoring an old database with the same key can break that assumption.
+
+| Ten processes, five trials each | Median join all | Median round p95 | Median restart | Worst restart |
+|---|---:|---:|---:|---:|
+| [Only lower ID dials](single-owners.jsonl), 1c44be3 | 1285 ms | 77.1 ms | 5274 ms | 5523 ms |
+| [Other side can dial after 100 ms](backup-owners.jsonl), d09183f | 411 ms | 43.7 ms | 30 ms | 125 ms |
+| [Other side waits 1500 ms](wp-delay-owners.jsonl) | 1436 ms | 88.3 ms | 1526 ms | 1613 ms |
+
+With only one dialer the surviving process can still think the dead
+connection is live. A restarted peer needs to be able to initiate.
+Keep the short delay for small private networks. At two and three
+processes its median join was 151 and 174 ms. The decoded read medians
+were 0.339, 0.263 and 0.306 ms at two, three and ten. Ten processes
+consumed 174 MB RSS and a median 160 ms of CPU during a one-second idle
+window. That last result misses the idle goal. This is a startup window,
+not a long-term power measurement.
+
+At 250 ms RTT and 0.1% packet loss, the [alternating runs](commands.jsonl)
+at ten machines sent 47,577 bytes for 50 warm calls using streams alone
+and 1,180,792 with the two outbound feeds. Median warm latency was 253 ms
+in both. The entry was killed before the measurement, so this counts
+background reconnects and all other loopback traffic. With the
+[short delay](wp-backup-ten.jsonl) it still took 1,167,567 bytes. The
+[long delay](wp-delay-ten.jsonl) reduced that to 334,475 bytes at the
+cost of slow recovery. These last two series were separate runs under
+shared CPU and disk load. They do not prove a general speedup.
+
+To repeat the delay experiment, change the initial backup sleep in
+src/owners.rs at d09183f from 100 to 1500 ms and rebuild release. Run
+the writer test above. For the last two command series use direct.py
+with the size loop limited to ten, argument 5 and the compare.sh netem
+settings with delay 125 ms on loopback. compare.sh uses the checkout's
+current code as its second variant. Use 26a43e0 for the older feed.
