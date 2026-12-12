@@ -30,7 +30,7 @@ struct Inner {
     ep: Endpoint,
     db: Mutex<Db>,
     members: watch::Sender<Peers>,
-    live: watch::Sender<BTreeSet<String>>,
+    live: watch::Sender<BTreeMap<String, usize>>,
     updates: watch::Sender<()>,
     local: watch::Sender<()>,
 }
@@ -62,7 +62,7 @@ impl Node {
             ep: ep.clone(),
             db: Mutex::new(db),
             members: watch::channel(Peers::new()).0,
-            live: watch::channel(BTreeSet::new()).0,
+            live: watch::channel(BTreeMap::new()).0,
             updates: watch::channel(()).0,
             local: watch::channel(()).0,
         }));
@@ -97,13 +97,16 @@ impl Node {
                         let weak = weak.clone();
                         let server = server.clone();
                         let peer = conn.remote_id();
+                        let link = conn.stable_id();
                         tokio::spawn(async move {
                             let mut op = [0];
                             if rx.read_exact(&mut op).await.is_err() {
                                 return;
                             }
-                            if op == [2] {
-                                let _ = serve_owner(weak, peer, tx, rx).await;
+                            if op == [3] {
+                                if weak.upgrade().is_some_and(|n| peer < n.ep.id()) {
+                                    let _ = sync(&weak, peer, link, tx, rx).await;
+                                }
                             } else if let Some(s) = server {
                                 let _ = s.handle(op, peer, tx, rx).await;
                             }
@@ -135,25 +138,23 @@ impl Node {
         if !changed {
             return Ok(());
         }
-        self.0.live.send_replace(BTreeSet::new());
+        self.0.live.send_replace(BTreeMap::new());
         self.0.updates.send_replace(());
         self.0.local.send_replace(());
         for (name, (id, addr)) in peers {
+            if id < self.0.ep.id() {
+                continue;
+            }
             let mut changes = self.0.members.subscribe();
             let weak = Arc::downgrade(&self.0);
             let ep = self.0.ep.clone();
             tokio::spawn(async move {
                 let follow = async {
                     loop {
-                        if let Err(err) = receive(&weak, &ep, &name, id, addr).await
+                        if let Err(err) = connect(&weak, &ep, id, addr).await
                             && std::env::var_os("WAYPOST_DEBUG").is_some()
                         {
                             eprintln!("lost observation stream from {name} ({addr}): {err:#}");
-                        }
-                        if let Some(n) = weak.upgrade() {
-                            n.live.send_if_modified(|p| p.remove(&name));
-                        } else {
-                            return;
                         }
                         tokio::time::sleep(Duration::from_millis(300)).await;
                     }
@@ -176,7 +177,7 @@ impl Node {
     pub async fn peers(&self, previous: Option<Vec<String>>) -> Vec<String> {
         let mut rx = self.0.live.subscribe();
         loop {
-            let names = rx.borrow_and_update().iter().cloned().collect();
+            let names = rx.borrow_and_update().keys().cloned().collect();
             if previous.as_ref() != Some(&names) {
                 return names;
             }
@@ -289,7 +290,7 @@ fn cursor(db: &Db, id: EndpointId) -> Result<u64> {
 }
 fn save(db: &Db, id: EndpointId, c: &Change) -> Result<()> {
     db.execute(
-        "INSERT OR REPLACE INTO latest VALUES(?,?,?,?)",
+        "INSERT INTO latest VALUES(?,?,?,?) ON CONFLICT(owner,topic) DO UPDATE SET seq=excluded.seq,value=excluded.value WHERE latest.seq<excluded.seq",
         (id.to_string(), &c.name, i64::try_from(c.version)?, &c.value),
     )?;
     Ok(())
@@ -297,23 +298,41 @@ fn save(db: &Db, id: EndpointId, c: &Change) -> Result<()> {
 fn current(weak: &Weak<Inner>) -> Result<Arc<Inner>> {
     weak.upgrade().context("closed")
 }
-async fn serve_owner(
-    weak: Weak<Inner>,
+async fn sync(
+    weak: &Weak<Inner>,
     id: EndpointId,
+    link: usize,
     mut tx: SendStream,
     mut rx: RecvStream,
 ) -> Result<()> {
-    let mut updates = current(&weak)?.local.subscribe();
+    let mut roster = current(weak)?.members.subscribe();
+    let name = roster
+        .borrow()
+        .iter()
+        .find(|(_, (key, _))| *key == id)
+        .context("not admitted")?
+        .0
+        .clone();
+    let after = cursor(&current(weak)?.db.lock().unwrap(), id)?;
+    tx.write_all(&after.to_be_bytes()).await?;
     let mut buf = [0; 8];
     rx.read_exact(&mut buf).await?;
-    let mut after = u64::from_be_bytes(buf);
+    let result = tokio::select! {
+        _=roster.changed()=>Ok(()),
+        r=send(weak,tx,u64::from_be_bytes(buf))=>r,
+        r=receive(weak,rx,&name,id,link,after)=>r,
+    };
+    if let Some(n) = weak.upgrade() {
+        n.live
+            .send_if_modified(|p| p.get(&name) == Some(&link) && p.remove(&name).is_some());
+    }
+    result
+}
+async fn send(weak: &Weak<Inner>, mut tx: SendStream, mut after: u64) -> Result<()> {
+    let mut updates = current(weak)?.local.subscribe();
     loop {
         let row = {
             let n = current(&weak)?;
-            ensure!(
-                n.members.borrow().values().any(|(key, _)| *key == id),
-                "not admitted"
-            );
             let db = n.db.lock().unwrap();
             db.query_row(
                 "SELECT topic,seq,value FROM latest WHERE owner=? AND seq>? ORDER BY seq LIMIT 1",
@@ -340,10 +359,9 @@ async fn serve_owner(
         }
     }
 }
-async fn receive(
+async fn connect(
     weak: &Weak<Inner>,
     ep: &Endpoint,
-    name: &str,
     id: EndpointId,
     addr: SocketAddr,
 ) -> Result<()> {
@@ -356,11 +374,18 @@ async fn receive(
     if let Some(server) = current(weak)?.server.clone() {
         server.refresh(&conn).await?;
     }
-    let (mut tx, mut rx) = conn.open_bi().await?;
-    let mut after = cursor(&current(weak)?.db.lock().unwrap(), id)?;
-    tx.write_all(&[2]).await?;
-    tx.write_all(&after.to_be_bytes()).await?;
-    tx.finish()?;
+    let (mut tx, rx) = conn.open_bi().await?;
+    tx.write_all(&[3]).await?;
+    sync(weak, id, conn.stable_id(), tx, rx).await
+}
+async fn receive(
+    weak: &Weak<Inner>,
+    mut rx: RecvStream,
+    name: &str,
+    id: EndpointId,
+    link: usize,
+    mut after: u64,
+) -> Result<()> {
     loop {
         let mut size = [0; 4];
         rx.read_exact(&mut size).await?;
@@ -368,8 +393,9 @@ async fn receive(
         if size == 0 {
             let n = current(weak)?;
             let roster = n.members.borrow();
-            ensure!(roster.get(name) == Some(&(id, addr)), "removed");
-            n.live.send_if_modified(|p| p.insert(name.into()));
+            ensure!(roster.get(name).is_some_and(|m| m.0 == id), "removed");
+            n.live
+                .send_if_modified(|p| p.insert(name.into(), link) != Some(link));
             continue;
         }
         ensure!(size <= MAX, "oversize");
@@ -381,7 +407,10 @@ async fn receive(
             "unexpected owner or replay"
         );
         let n = current(weak)?;
-        ensure!(n.members.borrow().get(name) == Some(&(id, addr)), "removed");
+        ensure!(
+            n.members.borrow().get(name).is_some_and(|m| m.0 == id),
+            "removed"
+        );
         save(&n.db.lock().unwrap(), id, &c)?;
         after = c.version;
         n.updates.send_replace(());
