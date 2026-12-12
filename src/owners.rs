@@ -5,7 +5,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, SecretKey,
-    endpoint::{Connection, RecvStream, SendStream},
+    endpoint::{ConnectOptions, Connection, RecvStream, SendStream},
     protocol::{AcceptError, ProtocolHandler, Router},
 };
 use rusqlite::{Connection as Db, OptionalExtension};
@@ -409,10 +409,15 @@ async fn connect(
     id: EndpointId,
     addr: SocketAddr,
 ) -> Result<()> {
-    let conn: Connection = tokio::time::timeout(
-        Duration::from_secs(2),
-        ep.connect(EndpointAddr::new(id).with_ip_addr(addr), ALPN),
-    )
+    // Negotiate the owner link timeout without changing an attached
+    // endpoint's idle policy for application protocols.
+    let opts = ConnectOptions::new().with_transport_config(direct::transport()?);
+    let conn = tokio::time::timeout(Duration::from_secs(2), async {
+        let dial = ep
+            .connect_with_opts(EndpointAddr::new(id).with_ip_addr(addr), ALPN, opts)
+            .await?;
+        Ok::<_, anyhow::Error>(dial.await?)
+    })
     .await
     .context("owner dial timed out")??;
     // The peer can finish its subscription while this dial is in flight.

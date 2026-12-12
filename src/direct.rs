@@ -176,18 +176,20 @@ fn edit(dir: &Path, change: Option<&str>, args: &[String]) -> Result<String> {
     i.save(dir)?;
     Ok(serde_json::to_string(&i)?)
 }
+pub(crate) fn transport() -> Result<iroh::endpoint::QuicTransportConfig> {
+    Ok(iroh::endpoint::QuicTransportConfig::builder()
+        .max_idle_timeout(Some(Duration::from_secs(5).try_into()?))
+        .keep_alive_interval(Duration::from_secs(2))
+        .build())
+}
+
 pub(crate) async fn endpoint(sk: SecretKey, bind: SocketAddr) -> Result<Endpoint> {
     Ok(Endpoint::builder(presets::Minimal)
         .secret_key(sk)
         .clear_ip_transports()
         .bind_addr(bind)?
         .alpns(vec![ALPN.into()])
-        .transport_config(
-            iroh::endpoint::QuicTransportConfig::builder()
-                .max_idle_timeout(Some(Duration::from_secs(5).try_into()?))
-                .keep_alive_interval(Duration::from_secs(2))
-                .build(),
-        )
+        .transport_config(transport()?)
         .bind()
         .await?)
 }
