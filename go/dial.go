@@ -3,6 +3,7 @@ package waypost
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -24,9 +25,33 @@ func Dial(ctx context.Context, dir, name string) (net.Conn, error) {
 	if strings.ContainsAny(name, "\r\n") || name == "?" {
 		return nil, fmt.Errorf("invalid destination")
 	}
-	conn, err := new(net.Dialer).DialContext(ctx, "unix", filepath.Join(dir, "dial.sock"))
+	conn, status, err := open(ctx, dir, name)
 	if err != nil {
 		return nil, err
+	}
+	if status != "OK" {
+		conn.Close()
+		return nil, fmt.Errorf("%s: %s", name, status)
+	}
+	return conn, nil
+}
+
+// Names lists machines from this visit's invitation, including offline ones.
+func Names(ctx context.Context, dir string) ([]string, error) {
+	conn, line, err := open(ctx, dir, "?")
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	var names []string
+	err = json.Unmarshal([]byte(line), &names)
+	return names, err
+}
+
+func open(ctx context.Context, dir, name string) (net.Conn, string, error) {
+	conn, err := new(net.Dialer).DialContext(ctx, "unix", filepath.Join(dir, "dial.sock"))
+	if err != nil {
+		return nil, "", err
 	}
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	r := bufio.NewReader(conn)
@@ -37,14 +62,11 @@ func Dial(ctx context.Context, dir, name string) (net.Conn, error) {
 	if !stop() {
 		err = ctx.Err()
 	}
-	if err == nil && status != "OK\n" {
-		err = fmt.Errorf("%s: %s", name, strings.TrimSpace(status))
-	}
 	if err != nil {
 		conn.Close()
-		return nil, err
+		return nil, "", err
 	}
-	return stream{conn.(*net.UnixConn), r}, nil
+	return stream{conn.(*net.UnixConn), r}, strings.TrimSpace(status), nil
 }
 
 // Visit starts a temporary endpoint. Close it when the command ends.
