@@ -20,11 +20,8 @@ async fn open(s: Arc<Session>, stream: UnixStream) -> Result<()> {
     }
     Ok(())
 }
-fn attached(socket: std::path::PathBuf, members: serde_json::Value) {
-    println!(
-        "{}",
-        serde_json::json!({"socket": socket, "members": members})
-    );
+// The parent can disappear while Iroh binds or storage opens.
+fn follow_parent(socket: std::path::PathBuf) {
     std::thread::spawn(move || {
         let mut line = String::new();
         let _ = std::io::stdin().read_line(&mut line);
@@ -60,9 +57,13 @@ async fn main() -> Result<()> {
             if sock.exists() {
                 std::fs::remove_file(&sock)?
             }
+            follow_parent(sock.clone());
             let session = Arc::new(Session::visit(dir, args.get(2).context("entry")?).await?);
             let listener = UnixListener::bind(&sock)?;
-            attached(sock, serde_json::json!(session.assignments()));
+            println!(
+                "{}",
+                serde_json::json!({"socket": sock, "members": session.assignments()})
+            );
             loop {
                 let (stream, _) = listener.accept().await?;
                 tokio::spawn(open(session.clone(), stream));
