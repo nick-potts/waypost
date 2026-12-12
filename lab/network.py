@@ -17,7 +17,7 @@ class Lab:
             key=subprocess.check_output([BIN,'init',self.root/str(i)],text=True).strip()
             s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
             sockets.append(s)
-            s.bind(('127.0.0.1',0))
+            s.bind(('127.0.0.1',18000+i if n>=1000 else 0))
             members[str(i)]=dict(key=key,addr='127.0.0.1:'+str(s.getsockname()[1]),topics=['seen','web'])
         self.members=members
         for i in range(n):
@@ -118,6 +118,29 @@ def scopes():
         rejected(ValueError,l.call,1,'snapshot',owner='0',name='private')
         print('scoped readers passed')
 
+
+def operator():
+    with Lab(4) as l:
+        # The operator keeps its key and version history locally. Only the entry changes.
+        for i,links in enumerate(([1],[],[1],[2])):
+            l.config(i,links)
+            l.start(i)
+        def begin(i,v):
+            return l.call(i,'begin',name='web',previous=v,value='next',required=['2','3'])
+        rejected(ValueError,begin,1,0)
+        c=begin(0,0)
+        assert l.call(3,'next',owner='0',name='web',after=0)==c
+        l.stop(0)
+        for i in (2,3):
+            l.call(i,'applied',change=c)
+        l.config(0,[3])
+        l.start(0)
+        l.call(0,'wait',change=c)
+        rejected(ValueError,begin,3,0)
+        rejected(ValueError,l.call,1,'publish',name='web',value='forged')
+        print('operator recovered through a different entry')
+
 if __name__=='__main__':
     safety()
     scopes()
+    operator()
