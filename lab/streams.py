@@ -65,8 +65,6 @@ with tempfile.TemporaryDirectory() as root:
             wait(host / "operator.sock")
             start(post, "serve", host)
             run(post, "join", reader, admin_key, key, addr)
-            start(post, "visit", reader, env)
-            wait(reader / "dial.sock")
             watcher = start(go, reader, env, "watch")
             line(watcher, env)
             assert run(rust, reader, env, env, "session", body="bad\n") == ""
@@ -76,8 +74,6 @@ with tempfile.TemporaryDirectory() as root:
             )
             line(watcher, "green")
             assert run(go, reader, env, "inspect") == "green"
-            start(post, "visit", admin, env)
-            wait(admin / "dial.sock")
             watcher = start(rust, reader, env, env, "watch")
             line(watcher, "green")
             assert (

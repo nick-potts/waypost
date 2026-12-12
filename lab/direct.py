@@ -77,16 +77,16 @@ async def run(root, n):
         procs.append(p)
         return p
 
+    sockets = {}
+
     async def visit(p, entry):
-        sock = p / "dial.sock"
-        sock.unlink(missing_ok=True)
-        proc = start("visit", p, entry.name)
-        await until(lambda: sock.exists() or proc.poll() is not None)
-        assert proc.poll() is None
+        proc = subprocess.Popen([post, "visit", p, entry.name], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        procs.append(proc)
+        sockets[p] = json.loads(proc.stdout.readline())["socket"]
         return proc
 
     async def ask(p, target):
-        r, w = await a.open_unix_connection(p / "dial.sock")
+        r, w = await a.open_unix_connection(sockets[p])
         try:
             w.write((target.name + "\n").encode())
             status = await r.readline()

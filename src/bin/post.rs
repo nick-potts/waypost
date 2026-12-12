@@ -11,14 +11,7 @@ async fn open(s: Arc<Session>, stream: UnixStream) -> Result<()> {
     let mut local = BufReader::new(stream);
     let mut line = String::new();
     local.read_line(&mut line).await?;
-    let name = line.trim_end();
-    if name == "?" {
-        local
-            .write_all(format!("{}\n", serde_json::to_string(&s.assignments())?).as_bytes())
-            .await?;
-        return Ok(());
-    }
-    match s.dial(name).await {
+    match s.dial(line.trim_end()).await {
         Ok(mut remote) => {
             local.write_all(b"OK\n").await?;
             io::copy_bidirectional(&mut local, &mut remote).await?;
@@ -27,11 +20,15 @@ async fn open(s: Arc<Session>, stream: UnixStream) -> Result<()> {
     }
     Ok(())
 }
-fn attached() {
-    println!("ready");
-    std::thread::spawn(|| {
+fn attached(socket: std::path::PathBuf, members: serde_json::Value) {
+    println!(
+        "{}",
+        serde_json::json!({"socket": socket, "members": members})
+    );
+    std::thread::spawn(move || {
         let mut line = String::new();
         let _ = std::io::stdin().read_line(&mut line);
+        let _ = std::fs::remove_file(socket);
         std::process::exit(0);
     });
 }
@@ -59,15 +56,13 @@ async fn main() -> Result<()> {
         }
         "serve" => local::serve(dir, args.get(2).is_some_and(|s| s == "--attached")).await?,
         "visit" => {
-            let sock = dir.join("dial.sock");
+            let sock = dir.join(format!("{}.sock", std::process::id()));
             if sock.exists() {
                 std::fs::remove_file(&sock)?
             }
             let session = Arc::new(Session::visit(dir, args.get(2).context("entry")?).await?);
-            let listener = UnixListener::bind(sock)?;
-            if args.get(3).is_some_and(|s| s == "--attached") {
-                attached();
-            }
+            let listener = UnixListener::bind(&sock)?;
+            attached(sock, serde_json::json!(session.assignments()));
             loop {
                 let (stream, _) = listener.accept().await?;
                 tokio::spawn(open(session.clone(), stream));

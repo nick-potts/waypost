@@ -57,10 +57,8 @@ the signed list. Give another device the role `reader` for inspection only.
 target/debug/examples/streams "$d/cli" a b inspect
 kill "$a_pid"
 printf 'green\n' | target/debug/examples/streams "$d/cli" b b session
-post visit "$d/cli" b & visit_pid=$!
-while [ ! -S "$d/cli/dial.sock" ]; do sleep .05; done
 streams "$d/cli" b inspect
-kill "$visit_pid" "$app_pid" "$b_pid"
+kill "$app_pid" "$b_pid"
 ```
 
 Direct addresses work by default. If some members cannot exchange UDP,
@@ -74,7 +72,9 @@ can still break a call if there is no working direct path.
 
 Here is a complete request once you have the directory. Rust embeds the
 endpoint. Go starts the same Rust code for the life of the command.
-Put `post` on PATH. Use one visit per directory at a time.
+Put `post` on PATH. Each visit owns its streams. Closing a short
+inspection leaves a longer watch running. Directory edits still belong
+to one administrator working in sequence.
 
 ```rust
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -91,12 +91,13 @@ async fn inspect(dir: &std::path::Path) -> anyhow::Result<String> {
 ```
 
 ```go
-// Imports: bufio, context, io, waypost.local/sdk (package waypost).
+// Import bufio, context, fmt, io and waypost.local/sdk (package waypost).
 func inspect(ctx context.Context, dir string) (string, error) {
     visit, err := waypost.Visit(ctx, dir, "a")
     if err != nil { return "", err }
     defer visit.Close()
-    b, err := waypost.Dial(ctx, dir, "b")
+    fmt.Println(visit.Names())
+    b, err := visit.Dial(ctx, "b")
     if err != nil { return "", err }
     defer b.Close()
     if _, err := io.WriteString(b, "inspect\n"); err != nil { return "", err }
@@ -112,6 +113,11 @@ bytes. Stream files with `io.Copy` or `tokio::io::copy`. Verify the expected
 digest at the destination. A stream alone has no content cache.
 
 ## Predict a failure
+
+- The visitor learns the signed membership at the start. `Names` includes
+  machines that are currently offline. A successful dial can still end
+  before the first reply. Wait for the owner's answer before assuming
+  anything about the result.
 
 - The destination sends operator streams to `operator.sock` and member
   streams to `read.sock`. Keep both sockets private. Expose only selected
@@ -215,7 +221,7 @@ let (_, next) = node.assignments(members_revision).await?;
 ```
 
 A visiting CLI can also read its verified directory with
-`waypost.Assignments(ctx, dir)` in Go or `session.assignments()` in Rust.
+`visit.Assignments()` in Go or `session.assignments()` in Rust.
 This is the snapshot from the start of the visit. Start a new visit
 to see a later invitation.
 

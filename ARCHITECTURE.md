@@ -36,17 +36,20 @@ same owner handler and omit directory exchange and the local application
 listener. Owner connections use a short idle timeout so a silent owner
 disappears promptly without imposing the same timeout on unrelated
 application protocols. Existing streams can outlive revocation. A partition
-delays removal. The experiments assume direct IP reachability. They do
-not establish NAT traversal, key rotation or secure initial key exchange.
+delays removal. Machines need a direct path or the optional relay.
+Public NAT traversal, key rotation and initial key exchange remain untested.
 
-[Go](go/dial.go) owns a temporary Rust child during a visit. Closing the
-parent pipe ends the child. The local protocol sends a destination line
-and gets a status line before switching to raw bytes. This keeps Go free
-of a second Iroh implementation, runtime callbacks and cross-language
-memory ownership. It costs a binary, Unix sockets, local copying, a process
-and one visit per directory. The host can run the same process next to an
-ordinary Unix listener. Both sockets trust their local filesystem.
-Cross-compilation, installation and upgrades remain untested.
+[Go](go/dial.go) owns a temporary Rust child during a visit. The child's
+first line hands back its private socket path and verified directory.
+The caller sends a destination line per connection and reads the status
+before switching to raw bytes. Closing the parent pipe ends the child.
+A separate socket for each visit lets a watch outlive an inspection
+without a lock or daemon. Keep each key directory private.
+
+This costs a binary, local copying and a process. An in-process bridge
+kept socket copying, added cgo and a target-specific archive, and won
+only two of six paired first-reply trials. A native Linux kit has run on
+disposable machines. Cross-compilation and upgrades remain untested.
 
 ## Which state survives?
 

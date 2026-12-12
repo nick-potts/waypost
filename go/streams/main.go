@@ -89,7 +89,13 @@ func main() {
 		}
 		select {}
 	}
-	c, err := wp.Dial(context.Background(), dir, name)
+	ctx := context.Background()
+	visit, err := wp.Visit(ctx, dir, name)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer visit.Close()
+	c, err := visit.Dial(ctx, name)
 	if err != nil {
 		log.Fatal(err)
 	}

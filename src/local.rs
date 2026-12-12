@@ -90,7 +90,7 @@ pub async fn serve(dir: &Path, attached: bool) -> Result<()> {
     }
     let listener = UnixListener::bind(&socket)?;
     if attached {
-        super::attached()
+        super::attached(socket, serde_json::Value::Null)
     }
     loop {
         let (stream, _) = listener.accept().await?;
