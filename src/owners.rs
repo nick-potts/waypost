@@ -145,7 +145,11 @@ impl Node {
             tokio::spawn(async move {
                 let follow = async {
                     loop {
-                        let _ = receive(&weak, &ep, &name, id, addr).await;
+                        if let Err(err) = receive(&weak, &ep, &name, id, addr).await
+                            && std::env::var_os("WAYPOST_DEBUG").is_some()
+                        {
+                            eprintln!("lost observation stream from {name} ({addr}): {err:#}");
+                        }
                         if let Some(n) = weak.upgrade() {
                             n.live.send_if_modified(|p| p.remove(&name));
                         } else {
@@ -343,9 +347,12 @@ async fn receive(
     id: EndpointId,
     addr: SocketAddr,
 ) -> Result<()> {
-    let conn: Connection = ep
-        .connect(EndpointAddr::new(id).with_ip_addr(addr), PROTOCOL)
-        .await?;
+    let conn: Connection = tokio::time::timeout(
+        Duration::from_secs(2),
+        ep.connect(EndpointAddr::new(id).with_ip_addr(addr), PROTOCOL),
+    )
+    .await
+    .context("owner dial timed out")??;
     if let Some(server) = current(weak)?.server.clone() {
         server.refresh(&conn).await?;
     }

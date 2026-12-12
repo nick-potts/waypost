@@ -121,7 +121,7 @@ digest at the destination. A stream alone has no content cache.
   Keep both versions on any error. Retry the same change after inspection.
 
 See [architecture and evidence](ARCHITECTURE.md) for what we deleted,
-where direct streams fall short and the [earlier replica](REPLICA.md).
+where direct streams fall short and the earlier replica at 19bcc8c.
 
 ## Observe a machine without a second network
 
@@ -133,7 +133,7 @@ identifies the writer in the trusted directory, never in the payload.
 
 ```rust
 let node = waypost::Node::open(dir).await?;
-node.publish("inventory", "[]", &[])?;
+node.publish("inventory", "[]")?;
 let first = node.next("b", "inventory", 0).await?;
 let newer = node.next("b", "inventory", first.version).await?;
 ```

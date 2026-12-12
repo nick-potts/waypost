@@ -22,7 +22,7 @@ def cpu(ps):
         sum(
             sum(map(int, Path(f"/proc/{p.pid}/stat").read_text().split()[13:15]))
             for p in ps
-            if p.poll() is None
+            if p.returncode is None
         )
         * 1000
         / os.sysconf("SC_CLK_TCK")
@@ -135,7 +135,7 @@ async def run(root, n):
         rss = sum(
             int(Path(f"/proc/{p.pid}/statm").read_text().split()[1])
             for p in procs
-            if p.poll() is None
+            if p.returncode is None
         ) * os.sysconf("SC_PAGE_SIZE")
         before = traffic()
         active = cpu(procs)
@@ -164,10 +164,12 @@ async def run(root, n):
         t = now()
         start("serve", machines[0])
         await until(
-            lambda: json.loads((machines[0] / "invite").read_text())["directory"][
-                "revision"
-            ]
-            == 2
+            lambda: (
+                json.loads((machines[0] / "invite").read_text())["directory"][
+                    "revision"
+                ]
+                == 2
+            )
         )
         assert await ask(admin, machines[0])
         print(
@@ -189,7 +191,7 @@ async def run(root, n):
         )
     finally:
         for p in procs:
-            if p.poll() is None:
+            if p.returncode is None:
                 kill(p)
         for s in servers:
             s.close()
@@ -203,4 +205,5 @@ async def main():
                     await run(Path(d), n)
 
 
-a.run(main())
+if __name__ == "__main__":
+    a.run(main())

@@ -194,6 +194,7 @@ pub async fn join(
         Invite::parse(&timeout(Duration::from_secs(5), rx.read_to_end(1024 * 1024)).await??)?;
     ensure!(book.directory.admin == admin, "wrong authority");
     book.directory.role(ep.id())?;
+    ep.close().await;
     book.save(dir)
 }
 
