@@ -227,12 +227,9 @@ impl Session {
         if slot.as_ref().is_none_or(|c| c.close_reason().is_some()) {
             *slot = Some(self.connect(name).await?);
         }
-        let (mut tx, mut rx) = slot.as_ref().unwrap().open_bi().await?;
+        let (mut tx, rx) = slot.as_ref().unwrap().open_bi().await?;
         drop(slot);
         tx.write_all(&[1]).await?;
-        let mut status = [0];
-        rx.read_exact(&mut status).await?;
-        ensure!(status == [1], "service unavailable");
         Ok(io::join(rx, tx))
     }
 }
@@ -313,7 +310,6 @@ impl Server {
             self.dir.join(book.directory.role(peer)?)
         };
         let mut app = UnixStream::connect(path).await?;
-        tx.write_all(&[1]).await?;
         io::copy_bidirectional(&mut io::join(rx, tx), &mut app).await?;
         Ok(())
     }
