@@ -1,0 +1,354 @@
+//! A signed directory introduces peers. Each application stream terminates at its owner.
+use anyhow::{Context, Result, ensure};
+use iroh::{
+    Endpoint, EndpointAddr, EndpointId, SecretKey, Signature,
+    endpoint::{Connection, presets},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs,
+    io::Write,
+    net::SocketAddr,
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    io::{self, AsyncRead, AsyncWrite},
+    net::UnixStream,
+    sync::{Mutex, watch},
+    time::timeout,
+};
+
+const PROTOCOL: &[u8] = b"waypost/direct/1";
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum Role {
+    Machine,
+    Reader,
+}
+#[derive(Serialize, Deserialize, Clone)]
+struct Member {
+    key: EndpointId,
+    addr: SocketAddr,
+    role: Role,
+}
+#[derive(Serialize, Deserialize, Clone)]
+struct Directory {
+    admin: EndpointId,
+    revision: u64,
+    members: BTreeMap<String, Member>,
+}
+#[derive(Serialize, Deserialize, Clone)]
+struct Invite {
+    directory: Directory,
+    signature: Signature,
+}
+impl Directory {
+    fn message(&self) -> Vec<u8> {
+        serde_json::to_vec(&(PROTOCOL, self)).unwrap()
+    }
+    fn role(&self, id: EndpointId) -> Result<&str> {
+        if id == self.admin {
+            return Ok("operator.sock");
+        }
+        ensure!(self.members.values().any(|m| m.key == id), "not a member");
+        Ok("read.sock")
+    }
+}
+impl Invite {
+    fn parse(bytes: &[u8]) -> Result<Self> {
+        let i: Self = serde_json::from_slice(bytes)?;
+        i.directory
+            .admin
+            .verify(&i.directory.message(), &i.signature)?;
+        Ok(i)
+    }
+    fn load(dir: &Path) -> Result<Self> {
+        Self::parse(&fs::read(dir.join("invite"))?)
+    }
+    fn save(&self, dir: &Path) -> Result<()> {
+        let path = dir.join("invite.tmp");
+        fs::write(&path, serde_json::to_vec(self)?)?;
+        fs::rename(path, dir.join("invite"))?;
+        Ok(())
+    }
+}
+fn secret(dir: &Path) -> Result<SecretKey> {
+    Ok(SecretKey::from_bytes(
+        &fs::read(dir.join("key"))?
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("invalid key"))?,
+    ))
+}
+pub fn key(dir: &Path) -> Result<EndpointId> {
+    fs::create_dir_all(dir)?;
+    if !dir.join("key").exists() {
+        let mut f = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(dir.join("key"))?;
+        f.write_all(&SecretKey::generate().to_bytes())?;
+    }
+    Ok(secret(dir)?.public())
+}
+pub fn invite(dir: &Path, args: &[String]) -> Result<String> {
+    let sk = secret(dir)?;
+    ensure!(args.len() % 4 == 0, "expected NAME KEY IP:PORT ROLE groups");
+    let mut keys = HashSet::from([sk.public()]);
+    let mut members = BTreeMap::new();
+    for a in args.chunks_exact(4) {
+        let key = a[1].parse()?;
+        ensure!(
+            keys.insert(key) && !a[0].is_empty() && a[0] != "?" && !a[0].contains(['\n', '\r']),
+            "invalid name or duplicate key"
+        );
+        let member = Member {
+            key,
+            addr: a[2].parse()?,
+            role: serde_json::from_value(a[3].clone().into())?,
+        };
+        ensure!(
+            members.insert(a[0].clone(), member).is_none(),
+            "duplicate name"
+        );
+    }
+    let revision = if dir.join("invite").exists() {
+        let old = Invite::load(dir)?.directory;
+        ensure!(old.admin == sk.public(), "wrong authority");
+        old.revision + 1
+    } else {
+        1
+    };
+    let directory = Directory {
+        admin: sk.public(),
+        revision,
+        members,
+    };
+    let i = Invite {
+        signature: sk.sign(&directory.message()),
+        directory,
+    };
+    i.save(dir)?;
+    Ok(serde_json::to_string(&i)?)
+}
+async fn endpoint(sk: SecretKey, bind: SocketAddr) -> Result<Endpoint> {
+    Ok(Endpoint::builder(presets::Minimal)
+        .secret_key(sk)
+        .clear_ip_transports()
+        .bind_addr(bind)?
+        .alpns(vec![PROTOCOL.into()])
+        .transport_config(
+            iroh::endpoint::QuicTransportConfig::builder()
+                .max_idle_timeout(Some(Duration::from_secs(5).try_into()?))
+                .keep_alive_interval(Duration::from_secs(2))
+                .build(),
+        )
+        .bind()
+        .await?)
+}
+
+async fn exchange(conn: &Connection, book: &Invite) -> Result<Invite> {
+    let (mut tx, mut rx) = conn.open_bi().await?;
+    tx.write_all(&[0]).await?;
+    tx.write_all(&serde_json::to_vec(book)?).await?;
+    tx.finish()?;
+    let other =
+        Invite::parse(&timeout(Duration::from_secs(5), rx.read_to_end(1024 * 1024)).await??)?;
+    ensure!(
+        other.directory.admin == book.directory.admin,
+        "wrong network"
+    );
+    Ok(other)
+}
+pub struct Session {
+    ep: Endpoint,
+    book: Invite,
+    links: BTreeMap<String, Mutex<Option<Connection>>>,
+}
+impl Session {
+    pub async fn visit(dir: &Path, entry: &str) -> Result<Self> {
+        let sk = secret(dir)?;
+        let book = Invite::load(dir)?;
+        book.directory.role(sk.public())?;
+        let ep = endpoint(sk, "0.0.0.0:0".parse()?).await?;
+        let mut s = Self {
+            ep,
+            book,
+            links: BTreeMap::new(),
+        };
+        let conn = s.connect(entry).await?;
+        let other = exchange(&conn, &s.book).await?;
+        if other.directory.revision > s.book.directory.revision {
+            other.directory.role(s.ep.id())?;
+            other.save(dir)?;
+            s.book = other;
+        }
+        for name in s.names() {
+            let reuse = name == entry && s.book.directory.members[&name].key == conn.remote_id();
+            s.links
+                .insert(name, Mutex::new(reuse.then(|| conn.clone())));
+        }
+        Ok(s)
+    }
+    pub fn names(&self) -> Vec<String> {
+        self.book
+            .directory
+            .members
+            .iter()
+            .filter(|(_, m)| m.role == Role::Machine)
+            .map(|(n, _)| n.clone())
+            .collect()
+    }
+    async fn connect(&self, name: &str) -> Result<Connection> {
+        let m = self
+            .book
+            .directory
+            .members
+            .get(name)
+            .context("unknown destination")?;
+        ensure!(m.role == Role::Machine, "not a machine");
+        let addr = EndpointAddr::new(m.key).with_ip_addr(m.addr);
+        Ok(timeout(Duration::from_secs(3), self.ep.connect(addr, PROTOCOL)).await??)
+    }
+    pub async fn dial(
+        &self,
+        name: &str,
+    ) -> Result<impl AsyncRead + AsyncWrite + Unpin + Send + 'static> {
+        let mut slot = self
+            .links
+            .get(name)
+            .context("unknown destination")?
+            .lock()
+            .await;
+        if slot.as_ref().is_none_or(|c| c.close_reason().is_some()) {
+            *slot = Some(self.connect(name).await?);
+        }
+        let (mut tx, mut rx) = slot.as_ref().unwrap().open_bi().await?;
+        drop(slot);
+        tx.write_all(&[1]).await?;
+        let mut status = [0];
+        rx.read_exact(&mut status).await?;
+        ensure!(status == [1], "service unavailable");
+        Ok(io::join(rx, tx))
+    }
+}
+struct Server {
+    dir: PathBuf,
+    book: watch::Sender<Invite>,
+    update: std::sync::Mutex<()>,
+    id: EndpointId,
+}
+impl Server {
+    fn learn(&self, offered: Invite) -> Result<()> {
+        let _guard = self.update.lock().unwrap();
+        ensure!(
+            self.book.borrow().directory.admin == offered.directory.admin,
+            "wrong network"
+        );
+        if offered.directory.revision > self.book.borrow().directory.revision {
+            offered.save(&self.dir)?;
+            self.book.send_replace(offered);
+        }
+        Ok(())
+    }
+    // Exchange once at startup and once per actual membership change.
+    async fn introduce(self: Arc<Self>, ep: Endpoint) {
+        let mut changes = self.book.subscribe();
+        loop {
+            let book = changes.borrow_and_update().clone();
+            for m in book
+                .directory
+                .members
+                .values()
+                .filter(|m| m.role == Role::Machine && m.key != self.id)
+            {
+                let addr = EndpointAddr::new(m.key).with_ip_addr(m.addr);
+                let (ep, server, book) = (ep.clone(), self.clone(), book.clone());
+                tokio::spawn(async move {
+                    if let Ok(Ok(conn)) =
+                        timeout(Duration::from_secs(3), ep.connect(addr, PROTOCOL)).await
+                        && let Ok(update) = exchange(&conn, &book).await
+                    {
+                        if let Err(e) = server.learn(update) {
+                            eprintln!("{e}");
+                        }
+                    }
+                });
+            }
+            if changes.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+
+    async fn handle(
+        &self,
+        peer: EndpointId,
+        mut tx: iroh::endpoint::SendStream,
+        mut rx: iroh::endpoint::RecvStream,
+    ) -> Result<()> {
+        let mut op = [0];
+        rx.read_exact(&mut op).await?;
+        if op == [0] {
+            let offered = Invite::parse(&rx.read_to_end(1024 * 1024).await?)?;
+            self.learn(offered)?;
+            let bytes = {
+                let book = self.book.borrow();
+                book.directory.role(peer)?;
+                book.directory.role(self.id)?;
+                serde_json::to_vec(&*book)?
+            };
+            tx.write_all(&bytes).await?;
+            tx.finish()?;
+            return Ok(());
+        }
+        ensure!(op == [1], "unknown operation");
+        let path = {
+            let book = self.book.borrow();
+            book.directory.role(self.id)?;
+            self.dir.join(book.directory.role(peer)?)
+        };
+        let mut app = UnixStream::connect(path).await?;
+        tx.write_all(&[1]).await?;
+        io::copy_bidirectional(&mut io::join(rx, tx), &mut app).await?;
+        Ok(())
+    }
+}
+pub async fn serve(dir: &Path) -> Result<()> {
+    let sk = secret(dir)?;
+    let book = Invite::load(dir)?;
+    let me = book
+        .directory
+        .members
+        .values()
+        .find(|m| m.key == sk.public() && m.role == Role::Machine)
+        .context("not enrolled")?;
+    let ep = endpoint(sk, me.addr).await?;
+    let server = Arc::new(Server {
+        dir: dir.into(),
+        book: watch::channel(book).0,
+        update: std::sync::Mutex::new(()),
+        id: ep.id(),
+    });
+    tokio::spawn(server.clone().introduce(ep.clone()));
+    while let Some(incoming) = ep.accept().await {
+        let server = server.clone();
+        tokio::spawn(async move {
+            let Ok(conn) = incoming.await else { return };
+            while let Ok((tx, rx)) = conn.accept_bi().await {
+                let server = server.clone();
+                let peer = conn.remote_id();
+                tokio::spawn(async move {
+                    if let Err(e) = server.handle(peer, tx, rx).await {
+                        eprintln!("{e}")
+                    }
+                });
+            }
+        });
+    }
+    Ok(())
+}

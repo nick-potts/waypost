@@ -1,0 +1,51 @@
+use anyhow::{Context, Result};
+use std::{path::Path, sync::Arc};
+use tokio::{
+    io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::{UnixListener, UnixStream},
+};
+use waypost::direct::{self, Session};
+async fn open(s: Arc<Session>, stream: UnixStream) -> Result<()> {
+    let mut local = BufReader::new(stream);
+    let mut line = String::new();
+    local.read_line(&mut line).await?;
+    let name = line.trim_end();
+    if name == "?" {
+        local
+            .write_all(format!("{}\n", serde_json::to_string(&s.names())?).as_bytes())
+            .await?;
+        return Ok(());
+    }
+    match s.dial(name).await {
+        Ok(mut remote) => {
+            local.write_all(b"OK\n").await?;
+            io::copy_bidirectional(&mut local, &mut remote).await?;
+        }
+        Err(e) => local.write_all(format!("ERR {e}\n").as_bytes()).await?,
+    }
+    Ok(())
+}
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<()> {
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    let dir = Path::new(args.get(1).context("post key|invite|serve|visit DIR ...")?);
+    match args[0].as_str() {
+        "key" => println!("{}", direct::key(dir)?),
+        "invite" => println!("{}", direct::invite(dir, &args[2..])?),
+        "serve" => direct::serve(dir).await?,
+        "visit" => {
+            let sock = dir.join("dial.sock");
+            if sock.exists() {
+                std::fs::remove_file(&sock)?
+            }
+            let session = Arc::new(Session::visit(dir, args.get(2).context("entry")?).await?);
+            let listener = UnixListener::bind(sock)?;
+            loop {
+                let (stream, _) = listener.accept().await?;
+                tokio::spawn(open(session.clone(), stream));
+            }
+        }
+        _ => anyhow::bail!("unknown command"),
+    }
+    Ok(())
+}
