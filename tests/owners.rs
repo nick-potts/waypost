@@ -26,9 +26,18 @@ async fn owners() -> Result<()> {
         a.set_peers(BTreeMap::new())?;
         assert!(a.rtts().is_empty());
         assert!(a.snapshot("b", "cpu").is_err());
+        let memory = b.publish("memory", "100")?;
         b.publish("cpu", "3")?;
+        let disk = b.publish("disk", "200")?;
+        let cpu = b.publish("cpu", "4")?;
         a.set_peers(bs)?;
-        assert_eq!(a.next("b", "cpu", x.version).await?.value, "3");
+        // Seeing the last write means we saw every intervening topic,
+        // even if an intermediate value for cpu was skipped.
+        assert_eq!(a.next("b", "cpu", cpu.version - 1).await?, cpu);
+        assert_eq!(a.snapshot("b", "memory")?, Some(memory));
+        assert_eq!(a.snapshot("b", "disk")?, Some(disk.clone()));
+        let (_, rows) = a.changes("disk", &BTreeMap::new()).await?;
+        assert_eq!(rows, [disk]);
         drop(a);
         drop(b);
         std::fs::remove_dir_all(dir)?;

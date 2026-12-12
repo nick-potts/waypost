@@ -262,24 +262,7 @@ impl Node {
                 .context("not a member")?
                 .0
         };
-        Ok(self
-            .0
-            .db
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT seq,value FROM latest WHERE owner=? AND topic=?",
-                (key.to_string(), name),
-                |r| {
-                    Ok(Change {
-                        owner: owner.into(),
-                        name: name.into(),
-                        version: r.get::<_, i64>(0)? as u64,
-                        value: r.get(1)?,
-                    })
-                },
-            )
-            .optional()?)
+        read(&self.0.db.lock().unwrap(), key, owner, Some(name), 0)
     }
     /// One local read for all changed owners. Subscribe before checking
     /// snapshots so writes during a read wake the next iteration.
@@ -293,23 +276,10 @@ impl Node {
             {
                 let peers = self.0.members.borrow();
                 let db = self.0.db.lock().unwrap();
-                let mut query = db.prepare_cached(
-                    "SELECT seq,value FROM latest WHERE owner=? AND topic=? AND seq>?",
-                )?;
                 let mut rows = Vec::new();
                 for (owner, (id, _)) in peers.iter() {
                     let after = known.get(owner).copied().unwrap_or_default();
-                    if let Some(change) = query
-                        .query_row((id.to_string(), topic, i64::try_from(after)?), |r| {
-                            Ok(Change {
-                                owner: owner.clone(),
-                                name: topic.into(),
-                                version: r.get::<_, i64>(0)? as u64,
-                                value: r.get(1)?,
-                            })
-                        })
-                        .optional()?
-                    {
+                    if let Some(change) = read(&db, *id, owner, Some(topic), after)? {
                         rows.push(change)
                     }
                 }
@@ -332,6 +302,31 @@ impl Node {
             rx.changed().await?;
         }
     }
+}
+// A subscriber asks for one topic. The transport takes the next changed
+// topic in sequence order so the recipient needs just one cursor per owner.
+fn read(
+    db: &Db,
+    id: EndpointId,
+    owner: &str,
+    topic: Option<&str>,
+    after: u64,
+) -> Result<Option<Change>> {
+    let mut query = db.prepare_cached(
+        "SELECT topic,seq,value FROM latest
+         WHERE owner=?1 AND seq>?2 AND (?3 IS NULL OR topic=?3)
+         ORDER BY seq LIMIT 1",
+    )?;
+    Ok(query
+        .query_row((id.to_string(), i64::try_from(after)?, topic), |r| {
+            Ok(Change {
+                owner: owner.to_owned(),
+                name: r.get(0)?,
+                version: r.get::<_, i64>(1)? as u64,
+                value: r.get(2)?,
+            })
+        })
+        .optional()?)
 }
 fn cursor(db: &Db, id: EndpointId) -> Result<u64> {
     Ok(db.query_row(
@@ -388,20 +383,7 @@ async fn send(weak: &Weak<Inner>, mut tx: SendStream, mut after: u64) -> Result<
     loop {
         let row = {
             let n = current(weak)?;
-            let db = n.db.lock().unwrap();
-            db.query_row(
-                "SELECT topic,seq,value FROM latest WHERE owner=? AND seq>? ORDER BY seq LIMIT 1",
-                (n.ep.id().to_string(), i64::try_from(after)?),
-                |r| {
-                    Ok(Change {
-                        owner: n.name.clone(),
-                        name: r.get(0)?,
-                        version: r.get::<_, i64>(1)? as u64,
-                        value: r.get(2)?,
-                    })
-                },
-            )
-            .optional()?
+            read(&n.db.lock().unwrap(), n.ep.id(), &n.name, None, after)?
         };
         if let Some(c) = row {
             let bytes = serde_json::to_vec(&c)?;
