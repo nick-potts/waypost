@@ -168,3 +168,7 @@ transport timeout. This can delay fallback when an entry is down. The
 owner subscriptions still retry independently. A one-way UDP block
 also failed on startup in a separate application test. We have no
 evidence that a relay can repair an arbitrary partial path.
+
+[Local persistence comparison](storage/README.md) runs the same concurrent
+owners against SQLite, one file per owner and one file per topic. It also
+checks every saved value after killing every process.

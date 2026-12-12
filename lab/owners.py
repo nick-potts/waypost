@@ -122,7 +122,7 @@ async def run(root, n):
         idle = cpu(procs.values())
         await a.sleep(1)
         idle = cpu(procs.values()) - idle
-        disk = sum(f.stat().st_size for h in hosts for f in h.iterdir() if f.is_file())
+        disk = sum(f.stat().st_size for h in hosts for f in h.rglob("*") if f.is_file())
         h = hosts[-1]
         reads = []
         for _ in range(100):
@@ -172,4 +172,5 @@ async def main():
                 await run(Path(d), n)
 
 
-a.run(main())
+if __name__ == "__main__":
+    a.run(main())
