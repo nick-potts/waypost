@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"os/exec"
+	"strings"
 	"testing"
 )
 
@@ -43,5 +44,8 @@ func TestAmendInvitation(t *testing.T) {
 	}
 	if result.Directory.Revision != 3 || len(result.Directory.Members) != 1 || result.Directory.Members["b"] == nil {
 		t.Fatal(string(data))
+	}
+	if _, err := Visit(ctx, admin, "a"); err == nil || !strings.Contains(err.Error(), "unknown destination") {
+		t.Fatalf("removed entry should explain failed visit: %v", err)
 	}
 }

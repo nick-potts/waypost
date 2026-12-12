@@ -2,6 +2,7 @@ package waypost
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -76,7 +77,12 @@ func Visit(ctx context.Context, dir, entry string) (io.Closer, error) {
 }
 func start(ctx context.Context, args ...string) (*visit, error) {
 	cmd := exec.CommandContext(ctx, "post", append(args, "--attached")...)
+	var failure bytes.Buffer
 	cmd.Stderr = os.Stderr
+	if args[0] == "visit" {
+		// A caller can try another entry. Only the caller knows if the command failed.
+		cmd.Stderr = &failure
+	}
 	input, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -91,6 +97,9 @@ func start(ctx context.Context, args ...string) (*visit, error) {
 	if line, err := bufio.NewReader(out).ReadString('\n'); err != nil || line != "ready\n" {
 		input.Close()
 		cmd.Wait()
+		if failure.Len() != 0 {
+			return nil, fmt.Errorf("post visit: %s", strings.TrimSpace(failure.String()))
+		}
 		return nil, fmt.Errorf("post %s did not become ready", args[0])
 	}
 	return &visit{cmd, input}, nil
