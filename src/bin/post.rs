@@ -46,6 +46,14 @@ async fn main() -> Result<()> {
             }
             let session = Arc::new(Session::visit(dir, args.get(2).context("entry")?).await?);
             let listener = UnixListener::bind(sock)?;
+            if args.get(3).is_some_and(|s| s == "--attached") {
+                println!("ready");
+                std::thread::spawn(|| {
+                    let mut line = String::new();
+                    let _ = std::io::stdin().read_line(&mut line);
+                    std::process::exit(0);
+                });
+            }
             loop {
                 let (stream, _) = listener.accept().await?;
                 tokio::spawn(open(session.clone(), stream));

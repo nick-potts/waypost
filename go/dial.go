@@ -4,7 +4,10 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"net"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 )
@@ -42,4 +45,38 @@ func Dial(ctx context.Context, dir, name string) (net.Conn, error) {
 		return nil, err
 	}
 	return stream{conn.(*net.UnixConn), r}, nil
+}
+
+// Visit starts a temporary endpoint. Close it when the command ends.
+// One visitor owns DIR at a time. Closing stdin also covers an abrupt CLI exit.
+func Visit(ctx context.Context, dir, entry string) (io.Closer, error) {
+	cmd := exec.CommandContext(ctx, "post", "visit", dir, entry, "--attached")
+	cmd.Stderr = os.Stderr
+	input, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err = cmd.Start(); err != nil {
+		return nil, err
+	}
+	if line, err := bufio.NewReader(out).ReadString('\n'); err != nil || line != "ready\n" {
+		input.Close()
+		cmd.Wait()
+		return nil, fmt.Errorf("could not join through %s", entry)
+	}
+	return visit{cmd, input}, nil
+}
+
+type visit struct {
+	cmd   *exec.Cmd
+	input io.WriteCloser
+}
+
+func (v visit) Close() error {
+	v.input.Close()
+	return v.cmd.Wait()
 }
