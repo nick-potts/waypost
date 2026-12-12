@@ -122,3 +122,31 @@ digest at the destination. A stream alone has no content cache.
 
 See [architecture and evidence](ARCHITECTURE.md) for what we deleted,
 where direct streams fall short and the [earlier replica](REPLICA.md).
+
+## Observe a machine without a second network
+
+A machine publishes the latest value of each named observation. Only
+another machine can follow it. A disconnected peer keeps its last copy.
+On reconnection the two owners exchange only changes since the last
+version received. A reader can skip intermediate values. The name
+identifies the writer in the trusted directory, never in the payload.
+
+```rust
+let node = waypost::Node::open(dir).await?;
+node.publish("inventory", "[]", &[])?;
+let first = node.next("b", "inventory", 0).await?;
+let newer = node.next("b", "inventory", first.version).await?;
+```
+
+```go
+node := waypost.Open(filepath.Join(dir, "node.sock"))
+_, err := node.Publish(ctx, "inventory", "[]")
+if err != nil { return err }
+first, err := node.Next(ctx, "b", "inventory", 0)
+if err != nil { return err }
+newer, err := node.Next(ctx, "b", "inventory", first.Version)
+```
+
+Use the ordinary application stream for commands requiring a reply.
+Removing a member makes its cached observations inaccessible. A new
+key with the same name starts a new history. Restart the watch at zero.
