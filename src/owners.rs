@@ -407,27 +407,17 @@ async fn receive(
     link: &Connection,
     mut after: u64,
 ) -> Result<()> {
-    let mut caught_up = false;
     loop {
         let mut size = [0; 4];
         rx.read_exact(&mut size).await?;
         let size = u32::from_be_bytes(size) as usize;
         if size == 0 {
-            if caught_up {
-                continue;
-            }
-            caught_up = true;
             let n = current(weak)?;
             let roster = n.members.borrow();
             ensure!(roster.get(name).is_some_and(|m| m.0 == id), "removed");
             n.live.send_if_modified(|p| {
-                // Only one end chooses when both dial. Always accept a restarted peer.
-                if let Some(old) = p.insert(name.into(), link.clone())
-                    && n.ep.id() < id
-                {
-                    old.close(0u32.into(), b"replaced");
-                }
-                true
+                p.insert(name.into(), link.clone())
+                    .is_none_or(|old| old.stable_id() != link.stable_id())
             });
             continue;
         }
