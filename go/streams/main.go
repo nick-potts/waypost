@@ -13,7 +13,7 @@ import (
 	"path/filepath"
 	"sync"
 
-	wp "waypost.local/sdk"
+	wp "github.com/nick-potts/waypost/go"
 )
 
 type observation struct {

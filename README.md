@@ -91,7 +91,7 @@ async fn inspect(dir: &std::path::Path) -> anyhow::Result<String> {
 ```
 
 ```go
-// Import bufio, context, fmt, io and waypost.local/sdk (package waypost).
+// Import bufio, context, fmt, io and github.com/nick-potts/waypost/go (package waypost).
 func inspect(ctx context.Context, dir string) (string, error) {
     visit, err := waypost.Visit(ctx, dir, "a")
     if err != nil { return "", err }
