@@ -157,3 +157,8 @@ reply, including after revocation. Treat only a complete response as
 confirmation. To edit one member, use `post admit DIR NAME KEY IP:PORT
 machine` or `post remove DIR NAME`, then visit a remaining member. The Go
 SDK provides Key, Admit, Share, Remove and Serve for this lifecycle.
+
+For a live diagnostic, use `node.rtts()` in Rust or `node.RTTs(ctx)`
+in Go. Each duration estimates the round trip of Iroh's current selected
+path to a caught-up peer. It can change on migration. An absent sample
+does not establish that the machine is down.

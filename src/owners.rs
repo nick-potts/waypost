@@ -30,7 +30,7 @@ struct Inner {
     ep: Endpoint,
     db: Mutex<Db>,
     members: watch::Sender<Peers>,
-    live: watch::Sender<BTreeMap<String, usize>>,
+    live: watch::Sender<BTreeMap<String, Connection>>,
     updates: watch::Sender<()>,
     local: watch::Sender<()>,
 }
@@ -97,7 +97,7 @@ impl Node {
                         let weak = weak.clone();
                         let server = server.clone();
                         let peer = conn.remote_id();
-                        let link = conn.stable_id();
+                        let link = conn.clone();
                         tokio::spawn(async move {
                             let mut op = [0];
                             if rx.read_exact(&mut op).await.is_err() {
@@ -189,6 +189,18 @@ impl Node {
             }
             rx.changed().await.unwrap();
         }
+    }
+    /// Iroh's current selected path estimate. No extra probes or sample history.
+    pub fn rtts(&self) -> BTreeMap<String, Duration> {
+        self.0
+            .live
+            .borrow()
+            .iter()
+            .filter_map(|(name, conn)| {
+                let rtt = conn.paths().iter().find(|p| p.is_selected())?.rtt();
+                Some((name.clone(), rtt))
+            })
+            .collect()
     }
     pub fn publish(&self, name: &str, value: &str) -> Result<Change> {
         let db = self.0.db.lock().unwrap();
@@ -307,7 +319,7 @@ fn current(weak: &Weak<Inner>) -> Result<Arc<Inner>> {
 async fn sync(
     weak: &Weak<Inner>,
     id: EndpointId,
-    link: usize,
+    link: Connection,
     mut tx: SendStream,
     mut rx: RecvStream,
 ) -> Result<()> {
@@ -326,11 +338,14 @@ async fn sync(
     let result = tokio::select! {
         _=roster.changed()=>Ok(()),
         r=send(weak,tx,u64::from_be_bytes(buf))=>r,
-        r=receive(weak,rx,&name,id,link,after)=>r,
+        r=receive(weak,rx,&name,id,&link,after)=>r,
     };
     if let Some(n) = weak.upgrade() {
-        n.live
-            .send_if_modified(|p| p.get(&name) == Some(&link) && p.remove(&name).is_some());
+        n.live.send_if_modified(|p| {
+            p.get(&name)
+                .is_some_and(|c| c.stable_id() == link.stable_id())
+                && p.remove(&name).is_some()
+        });
     }
     result
 }
@@ -382,14 +397,14 @@ async fn connect(
     }
     let (mut tx, rx) = conn.open_bi().await?;
     tx.write_all(&[3]).await?;
-    sync(weak, id, conn.stable_id(), tx, rx).await
+    sync(weak, id, conn, tx, rx).await
 }
 async fn receive(
     weak: &Weak<Inner>,
     mut rx: RecvStream,
     name: &str,
     id: EndpointId,
-    link: usize,
+    link: &Connection,
     mut after: u64,
 ) -> Result<()> {
     loop {
@@ -400,8 +415,10 @@ async fn receive(
             let n = current(weak)?;
             let roster = n.members.borrow();
             ensure!(roster.get(name).is_some_and(|m| m.0 == id), "removed");
-            n.live
-                .send_if_modified(|p| p.insert(name.into(), link) != Some(link));
+            n.live.send_if_modified(|p| {
+                p.insert(name.into(), link.clone())
+                    .is_none_or(|old| old.stable_id() != link.stable_id())
+            });
             continue;
         }
         ensure!(size <= MAX, "oversize");

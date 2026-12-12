@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"time"
 )
 
 type Node struct{ socket string }
@@ -87,4 +88,10 @@ func (n *Node) Changes(ctx context.Context, name string, known map[string]uint64
 	}
 	err := n.call(ctx, request{"op": "changes", "name": name, "known": known}, &result)
 	return result.Members, result.Changes, err
+}
+
+// RTTs returns the selected Iroh path's current estimate for each connected peer.
+func (n *Node) RTTs(ctx context.Context) (rtts map[string]time.Duration, err error) {
+	err = n.call(ctx, request{"op": "rtts"}, &rtts)
+	return
 }

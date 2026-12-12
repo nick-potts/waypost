@@ -12,6 +12,7 @@ use waypost::Node;
 #[serde(tag = "op", rename_all = "lowercase")]
 enum Request {
     Identity,
+    Rtts,
     Changes {
         name: String,
         known: std::collections::BTreeMap<String, u64>,
@@ -43,6 +44,12 @@ async fn answer(n: Node, line: &[u8]) -> Result<Value> {
             let (members, changes) = n.changes(&name, &known).await?;
             json!({"members":members,"changes":changes})
         }
+        Rtts => json!(
+            n.rtts()
+                .into_iter()
+                .map(|(name, d)| (name, d.as_nanos()))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        ),
         Identity => json!(n.name()),
         Directory { previous } => json!(n.directory(previous).await),
         Peers { previous } => json!(n.peers(previous).await),
