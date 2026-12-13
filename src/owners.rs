@@ -374,15 +374,14 @@ fn read(
         .optional()?)
 }
 fn cursor(db: &Db, id: EndpointId) -> Result<u64> {
-    Ok(db.query_row(
-        "SELECT coalesce(max(seq),0) FROM latest WHERE owner=?",
-        [id.to_string()],
-        |r| Ok(r.get::<_, i64>(0)? as u64),
-    )?)
+    Ok(db
+        .prepare_cached("SELECT coalesce(max(seq),0) FROM latest WHERE owner=?")?
+        .query_row([id.to_string()], |r| Ok(r.get::<_, i64>(0)? as u64))?)
 }
 fn save(db: &Db, id: EndpointId, c: &Change) -> Result<()> {
-    db.execute(
+    db.prepare_cached(
         "INSERT INTO latest VALUES(?,?,?,?) ON CONFLICT(owner,topic) DO UPDATE SET seq=excluded.seq,value=excluded.value WHERE latest.seq<excluded.seq",
+    )?.execute(
         (id.to_string(), &c.name, i64::try_from(c.version)?, &c.value),
     )?;
     Ok(())
