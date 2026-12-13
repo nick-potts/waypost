@@ -30,6 +30,12 @@ async fn owners() -> Result<()> {
         a.peers(Some(Vec::new())).await;
         assert!(a.rtts()["b"] > Duration::ZERO);
         assert_eq!((x.value.as_str(), y.value.as_str()), ("2", "1"));
+        let mut extended = bs.clone();
+        extended.insert("offline".into(), (SecretKey::generate().public(), addr()));
+        a.set_peers(extended)?;
+        assert_eq!(a.peers(None).await, ["b"]);
+        a.set_peers(bs.clone())?;
+        assert_eq!(a.peers(None).await, ["b"]);
         a.set_peers(BTreeMap::new())?;
         assert!(a.rtts().is_empty());
         assert!(a.snapshot("b", "cpu").is_err());

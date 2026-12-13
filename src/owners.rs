@@ -17,7 +17,7 @@ use std::{
     sync::{Arc, Mutex, Weak},
     time::Duration,
 };
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 type Peers = BTreeMap<String, (EndpointId, SocketAddr)>;
 const MAX: usize = 4 << 20;
@@ -35,6 +35,7 @@ struct Inner {
     ep: Endpoint,
     db: Mutex<Db>,
     members: watch::Sender<Peers>,
+    followers: Mutex<BTreeMap<String, oneshot::Sender<()>>>,
     live: watch::Sender<BTreeMap<String, Connection>>,
     updates: watch::Sender<()>,
     local: watch::Sender<()>,
@@ -121,6 +122,7 @@ impl Node {
             ep: ep.clone(),
             db: Mutex::new(db),
             members: watch::channel(Peers::new()).0,
+            followers: Mutex::default(),
             live: watch::channel(BTreeMap::new()).0,
             updates: watch::channel(()).0,
             local: watch::channel(()).0,
@@ -150,24 +152,40 @@ impl Node {
             peers.values().all(|(id, _)| ids.insert(*id)),
             "duplicate endpoint"
         );
+        let mut followers = self.0.followers.lock().unwrap();
+        let mut added = Vec::new();
         let changed = self.0.members.send_if_modified(|current| {
             if *current == peers {
-                false
-            } else {
-                *current = peers.clone();
-                true
+                return false;
             }
+            followers.retain(|name, _| current.get(name) == peers.get(name));
+            self.0.live.send_if_modified(|live| {
+                let before = live.len();
+                live.retain(|name, conn| {
+                    if current.get(name) == peers.get(name) {
+                        return true;
+                    }
+                    conn.close(0u8.into(), b"membership changed");
+                    false
+                });
+                live.len() != before
+            });
+            for (name, &entry) in &peers {
+                if current.get(name) != Some(&entry) {
+                    added.push((name.clone(), entry));
+                }
+            }
+            *current = peers;
+            true
         });
-        if !changed {
-            return Ok(());
+        if changed {
+            self.0.updates.send_replace(());
         }
-        self.0.live.send_replace(BTreeMap::new());
-        self.0.updates.send_replace(());
-        self.0.local.send_replace(());
-        for (name, (id, addr)) in peers {
+        for (name, (id, addr)) in added {
+            let (stop, stopped) = oneshot::channel();
+            followers.insert(name.clone(), stop);
             let backup = id < self.0.ep.id();
             let mut live = self.0.live.subscribe();
-            let mut changes = self.0.members.subscribe();
             let weak = Arc::downgrade(&self.0);
             let ep = self.0.ep.clone();
             tokio::spawn(async move {
@@ -208,7 +226,7 @@ impl Node {
                         }
                     }
                 };
-                tokio::select! {_=changes.changed()=>{},_=follow=>{}}
+                tokio::select! { _ = stopped => {}, _ = follow => {} }
             });
         }
         Ok(())
@@ -392,7 +410,7 @@ async fn sync(
     let mut buf = [0; 8];
     rx.read_exact(&mut buf).await?;
     let result = tokio::select! {
-        _=roster.changed()=>Ok(()),
+        _ = roster.wait_for(|m| m.get(&name).is_none_or(|e| e.0 != id)) => Ok(()),
         r=send(weak,tx,u64::from_be_bytes(buf))=>r,
         r=receive(weak,rx,&name,id,&link,after)=>r,
     };
