@@ -168,20 +168,11 @@ impl Node {
             let weak = Arc::downgrade(&node.0);
             let s = s.clone();
             tokio::spawn(async move {
-                s.clone()
-                    .introduce(ep, move |peers| {
-                        let Some(inner) = weak.upgrade() else { return };
-                        let _ = Node(inner.clone()).set_peers(peers);
-                        // Tell connected machines about the edit over links we
-                        // already hold. Each side sends the directory only if
-                        // the other is behind.
-                        let links: Vec<_> = inner.live.borrow().values().cloned().collect();
-                        for conn in links {
-                            let s = s.clone();
-                            tokio::spawn(async move { s.refresh(&conn).await });
-                        }
-                    })
-                    .await
+                s.introduce(ep, move |peers| {
+                    let Some(inner) = weak.upgrade() else { return };
+                    let _ = Node(inner).set_peers(peers);
+                })
+                .await
             });
         }
         Ok(node)
@@ -593,6 +584,9 @@ async fn sync(
         .context("not admitted")?
         .0
         .clone();
+    // Subscribe before either end signals readiness. An edit during setup
+    // must reach this link even before it appears in the live peer list.
+    let directory = Server::follow_directory(current(weak)?.server.clone(), &link);
     let after = cursor(&current(weak)?.store.lock().unwrap().db, id)?;
     tx.write_all(&after.to_be_bytes()).await?;
     let mut buf = [0; 8];
@@ -602,6 +596,7 @@ async fn sync(
             link.close(0u8.into(), b"removed");
             Ok(())
         }
+        r = directory => r,
         r = send(weak, tx, u64::from_be_bytes(buf)) => r,
         r = receive(weak, rx, &name, id, &link, after) => r,
     };
@@ -664,9 +659,6 @@ async fn follow_owner(weak: &Weak<Inner>, id: EndpointId, conn: Connection) -> R
         return Ok(());
     }
     tokio::spawn(serve(weak.clone(), conn.clone()));
-    if let Some(server) = current(weak)?.server.clone() {
-        server.refresh(&conn).await?;
-    }
     let (mut tx, rx) = conn.open_bi().await?;
     tx.write_all(&[3]).await?;
     sync(weak, id, conn, tx, rx).await

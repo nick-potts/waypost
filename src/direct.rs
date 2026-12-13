@@ -419,9 +419,29 @@ impl Server {
         }
         Ok(())
     }
+    // The dialler compares revisions once. Either side can send later edits.
+    pub(crate) fn follow_directory(
+        server: Option<Arc<Self>>,
+        conn: &Connection,
+    ) -> impl Future<Output = Result<()>> {
+        let changes = server.as_ref().map(|s| s.book.subscribe());
+        async move {
+            let (Some(s), Some(mut changes)) = (server, changes) else {
+                return std::future::pending().await;
+            };
+            if conn.side().is_client() {
+                changes.mark_changed();
+            }
+            loop {
+                changes.changed().await?;
+                s.refresh(conn).await?;
+            }
+        }
+    }
+
     /// Compare revisions on an existing link. Only the side that is behind
     /// receives the signed directory.
-    pub(crate) async fn refresh(&self, conn: &Connection) -> Result<()> {
+    async fn refresh(&self, conn: &Connection) -> Result<()> {
         let book = self.book.borrow().clone();
         let (mut tx, mut rx) = conn.open_bi().await?;
         tx.write_all(&[4]).await?;
