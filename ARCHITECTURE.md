@@ -194,3 +194,17 @@ grant changes, expires or loses its policy owner, Waypost drops that
 future. Give each approval a distinct identity. Use the same monotonic
 deadline for every lookup of a temporary grant. A read must yield and
 must not start detached work that can outlive the visit.
+
+## Publishing from an embedded SQLite database
+
+A host that already owns a SQLite catalog can pass a connection to
+`Node::attach_database`. Reserve `entries`, `by_topic` and `by_owner`
+for Waypost. Call `Node::publish` to read the application tables, validate
+the last publication and write a local receipt. The receipt and the owner
+edits commit in one transaction. A refused entry rolls them all back.
+The callback runs under the writer lock. Keep it short and avoid I/O or
+calls back into the node. Only the returned topic entries reach peers.
+
+This replaces the local journal between two independent stores. It does
+not provide an atomic remote snapshot, safe recovery from rolling the whole
+database back, or a mechanism to share one database between several nodes.

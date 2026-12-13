@@ -1,7 +1,7 @@
 use super::{Change, Changes, Inner, MAX, Node};
 use anyhow::{Context, Result, ensure};
 use iroh::EndpointId;
-use rusqlite::{Connection as Db, OptionalExtension, Row};
+use rusqlite::{Connection as Db, OptionalExtension, Row, Transaction, TransactionBehavior};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -17,9 +17,13 @@ impl Store {
     pub(super) fn open(dir: &Path) -> Result<Self> {
         std::fs::create_dir_all(dir)?;
         let db = Db::open(dir.join("owners.db"))?;
+        db.execute_batch("DROP TABLE IF EXISTS latest;")?;
+        Self::database(db)
+    }
+
+    pub(super) fn database(db: Db) -> Result<Self> {
         db.execute_batch(
             "PRAGMA journal_mode=WAL;
-             DROP TABLE IF EXISTS latest;
              CREATE TABLE IF NOT EXISTS entries(owner TEXT, topic TEXT, key TEXT, seq INTEGER,
                value TEXT, arrived INTEGER, PRIMARY KEY(owner,topic,key));
              CREATE INDEX IF NOT EXISTS by_owner ON entries(owner,seq);
@@ -118,38 +122,55 @@ impl Node {
         entries: &BTreeMap<String, V>,
         read: impl Fn(&V) -> Option<&str>,
     ) -> Result<Vec<Change>> {
-        self.write(topic, |current| {
-            let removed = current
-                .iter()
-                .filter(|(k, c)| !c.deleted && !entries.contains_key(*k))
-                .map(|(k, _)| (k.clone(), None));
-            let set = entries.iter().filter_map(|(key, entry)| {
-                let value = read(entry)?;
-                current
-                    .get(key)
-                    .is_none_or(|c| c.deleted || c.value != value)
-                    .then(|| (key.clone(), Some(value.to_owned())))
-            });
-            removed.chain(set).collect()
-        })
+        self.write(topic, |current| diff(current, entries, read))
     }
 
     fn write(
         &self,
         topic: &str,
-        plan: impl FnOnce(&BTreeMap<String, Change>) -> Vec<(String, Option<String>)>,
+        plan: impl FnOnce(&BTreeMap<String, Change>) -> Edits,
     ) -> Result<Vec<Change>> {
+        let (_, changes) = self.commit(topic, |_, current| Ok(((), plan(current))))?;
+        Ok(changes)
+    }
+
+    /// Build a complete topic from application tables. The application's
+    /// writes and all changed entries commit together. The callback holds
+    /// the writer lock and must not call the Node.
+    pub fn publish<T>(
+        &self,
+        topic: &str,
+        build: impl FnOnce(
+            &Transaction<'_>,
+            &BTreeMap<String, Change>,
+        ) -> Result<(T, BTreeMap<String, String>)>,
+    ) -> Result<T> {
+        let (result, _) = self.commit(topic, |tx, current| {
+            let (result, entries) = build(tx, current)?;
+            Ok((result, diff(current, &entries, |v| Some(v.as_str()))))
+        })?;
+        Ok(result)
+    }
+
+    fn commit<T>(
+        &self,
+        topic: &str,
+        plan: impl FnOnce(&Transaction<'_>, &BTreeMap<String, Change>) -> Result<(T, Edits)>,
+    ) -> Result<(T, Vec<Change>)> {
         let id = self.0.ep.id();
         let mut store = self.0.store.lock().unwrap();
-        let current = owned(&store.db, id, self.name(), topic)?;
-        let edits = plan(&current);
-        if edits.is_empty() {
-            return Ok(vec![]);
-        }
         let first = store.cursor(id)? + 1;
-        let mut out = Vec::with_capacity(edits.len());
-        let tx = store.db.unchecked_transaction()?;
         let mut arrived = store.arrived;
+        let tx = store
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = owned(&tx, id, self.name(), topic)?;
+        let (result, edits) = plan(&tx, &current)?;
+        if edits.is_empty() {
+            tx.commit()?;
+            return Ok((result, vec![]));
+        }
+        let mut out = Vec::with_capacity(edits.len());
         for (version, (key, value)) in (first..).zip(edits) {
             let c = Change {
                 owner: self.name().into(),
@@ -169,7 +190,7 @@ impl Node {
         drop(store);
         self.0.updates.send_replace(());
         self.0.local.send_replace(());
-        Ok(out)
+        Ok((result, out))
     }
     fn key_of(&self, owner: &str) -> Result<EndpointId> {
         if owner == self.name() {
@@ -335,4 +356,25 @@ fn save(db: &Db, id: EndpointId, c: &Change, arrived: u64) -> Result<bool> {
             i64::try_from(arrived)?,
         ))?
         > 0)
+}
+
+type Edits = Vec<(String, Option<String>)>;
+
+fn diff<V>(
+    current: &BTreeMap<String, Change>,
+    entries: &BTreeMap<String, V>,
+    read: impl Fn(&V) -> Option<&str>,
+) -> Edits {
+    let removed = current
+        .iter()
+        .filter(|(k, c)| !c.deleted && !entries.contains_key(*k))
+        .map(|(k, _)| (k.clone(), None));
+    let set = entries.iter().filter_map(|(key, entry)| {
+        let value = read(entry)?;
+        current
+            .get(key)
+            .is_none_or(|c| c.deleted || c.value != value)
+            .then(|| (key.clone(), Some(value.to_owned())))
+    });
+    removed.chain(set).collect()
 }

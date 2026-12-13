@@ -61,3 +61,40 @@ async fn one_endpoint_can_serve_an_application_beside_owner_updates() -> Result<
     })
     .await?
 }
+
+#[tokio::test]
+async fn local_receipts_and_owner_versions_commit_together() -> Result<()> {
+    let path =
+        std::env::temp_dir().join(format!("publisher-{}.db", SecretKey::generate().public()));
+    let db = rusqlite::Connection::open(&path)?;
+    db.execute_batch("CREATE TABLE receipts(id TEXT PRIMARY KEY)")?;
+    let ep = waypost::direct::endpoint(SecretKey::generate(), "127.0.0.1:0".parse()?, None).await?;
+    let node = Node::attach_database(rusqlite::Connection::open(&path)?, "a", ep.clone())?;
+    let publish = |id: &str, payload: String| {
+        node.publish("state", |tx, _| {
+            tx.execute("INSERT INTO receipts VALUES(?1)", [id])?;
+            Ok((
+                (),
+                BTreeMap::from([("a".to_owned(), id.to_owned()), ("b".to_owned(), payload)]),
+            ))
+        })
+    };
+    publish("first", "first".into())?;
+    let before = node.get("a", "state", "a")?;
+    assert!(publish("second", "x".repeat(4 << 20)).is_err());
+    assert_eq!(node.get("a", "state", "a")?, before);
+    publish("second", "second".into())?;
+    let current = node.get("a", "state", "a")?.unwrap();
+    assert_eq!(current.value, "second");
+    drop(node);
+    let reopened = Node::attach_database(rusqlite::Connection::open(&path)?, "a", ep.clone())?;
+    assert_eq!(reopened.get("a", "state", "a")?, Some(current));
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM receipts", [], |r| r.get::<_, i64>(0))?,
+        2
+    );
+    drop((db, reopened));
+    ep.close().await;
+    std::fs::remove_file(path)?;
+    Ok(())
+}
