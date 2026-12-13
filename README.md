@@ -225,6 +225,12 @@ if err != nil { return err }
 newer, err := node.Next(ctx, "b", "inventory", first.Version)
 ```
 
+To read a topic across the other machines, use `node.changes("inventory", None)`
+in Rust or `node.Changes(ctx, "inventory", nil)` in Go. Both return the local
+view immediately, even when you are alone. To wait for a change, pass a map
+from each returned member to its last version. Use zero for a member that
+has yet to publish.
+
 Things to know:
 
 - You may skip values in between. You always end up with the latest.

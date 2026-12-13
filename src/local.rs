@@ -18,7 +18,7 @@ enum Request {
     },
     Changes {
         name: String,
-        known: std::collections::BTreeMap<String, u64>,
+        known: Option<std::collections::BTreeMap<String, u64>>,
     },
     Directory {
         previous: Option<Vec<String>>,
@@ -44,7 +44,7 @@ async fn answer(n: Node, line: &[u8]) -> Result<Value> {
     use Request::*;
     Ok(match serde_json::from_slice(line)? {
         Changes { name, known } => {
-            let (members, changes) = n.changes(&name, &known).await?;
+            let (members, changes) = n.changes(&name, known.as_ref()).await?;
             json!({"members":members,"changes":changes})
         }
         Rtts => json!(

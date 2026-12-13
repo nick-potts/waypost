@@ -91,7 +91,8 @@ func (n *Node) Directory(ctx context.Context) (names []string, err error) {
 }
 
 // Changes returns the current membership and observations newer than known.
-// It waits when both are unchanged. Include absent observations at version zero.
+// Pass nil to read now, even on a single machine. A non-nil map waits for
+// either to change. Include absent observations at version zero.
 func (n *Node) Changes(ctx context.Context, name string, known map[string]uint64) ([]string, []Change, error) {
 	var result struct {
 		Members []string

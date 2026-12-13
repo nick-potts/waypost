@@ -14,6 +14,13 @@ async fn owners() -> Result<()> {
         let ab = addr();
         let a = Node::bind(&dir.join("a"), "a", akey.clone(), aa).await?;
         let b = Node::bind(&dir.join("b"), "b", bkey.clone(), ab).await?;
+        assert_eq!(a.changes("disk", None).await?, (vec![], vec![]));
+        let empty = BTreeMap::new();
+        tokio::select! {
+            biased;
+            _ = a.changes("disk", &empty) => panic!("unchanged membership must wait"),
+            _ = std::future::ready(()) => {}
+        }
         let bs = BTreeMap::from([("b".into(), (bkey.public(), ab))]);
         a.set_peers(bs.clone())?;
         b.set_peers(BTreeMap::from([("a".into(), (akey.public(), aa))]))?;
@@ -38,6 +45,7 @@ async fn owners() -> Result<()> {
         assert_eq!(a.snapshot("b", "disk")?, Some(disk.clone()));
         let (_, rows) = a.changes("disk", &BTreeMap::new()).await?;
         assert_eq!(rows, [disk]);
+        assert_eq!(a.changes("disk", None).await?.1, rows);
         drop(a);
         drop(b);
         std::fs::remove_dir_all(dir)?;

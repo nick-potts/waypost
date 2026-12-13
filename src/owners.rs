@@ -266,11 +266,13 @@ impl Node {
     }
     /// One local read for all changed owners. Subscribe before checking
     /// snapshots so writes during a read wake the next iteration.
-    pub async fn changes(
+    /// Pass None to read immediately, even when there are no other members.
+    pub async fn changes<'a>(
         &self,
         topic: &str,
-        known: &BTreeMap<String, u64>,
+        known: impl Into<Option<&'a BTreeMap<String, u64>>>,
     ) -> Result<(Vec<String>, Vec<Change>)> {
+        let known = known.into();
         let mut updates = self.0.updates.subscribe();
         loop {
             {
@@ -278,12 +280,12 @@ impl Node {
                 let db = self.0.db.lock().unwrap();
                 let mut rows = Vec::new();
                 for (owner, (id, _)) in peers.iter() {
-                    let after = known.get(owner).copied().unwrap_or_default();
+                    let after = known.and_then(|m| m.get(owner)).copied().unwrap_or(0);
                     if let Some(change) = read(&db, *id, owner, Some(topic), after)? {
                         rows.push(change)
                     }
                 }
-                if !rows.is_empty() || !known.keys().eq(peers.keys()) {
+                if !rows.is_empty() || known.is_none_or(|m| !m.keys().eq(peers.keys())) {
                     return Ok((peers.keys().cloned().collect(), rows));
                 }
             }

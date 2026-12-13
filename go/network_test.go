@@ -178,6 +178,15 @@ func TestAssignmentSurvivesAnOfflineOwner(t *testing.T) {
 	if err != nil || len(remaining) != 1 || remaining["a"] != "first" {
 		t.Fatal(remaining, err)
 	}
+	owners, _, err := node.Changes(ctx, "status", map[string]uint64{"b": 0})
+	if err != nil || len(owners) != 0 {
+		t.Fatal(owners, err)
+	}
+	// The initial read must also return when the machine is alone.
+	owners, changes, err := node.Changes(ctx, "status", nil)
+	if err != nil || len(owners) != 0 || len(changes) != 0 {
+		t.Fatal(owners, changes, err)
+	}
 }
 
 // An offline machine can recover the operator's directory through a survivor.
