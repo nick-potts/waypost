@@ -426,6 +426,7 @@ impl Server {
     }
     pub(crate) async fn offer(&self, conn: &Connection) -> Result<()> {
         let book = self.book.borrow().clone();
+        book.directory.machine(conn.remote_id())?;
         self.learn(exchange(conn, book.directory.admin, Some(&book)).await?)
     }
 
@@ -443,20 +444,25 @@ impl Server {
 
     // Subscribe before exchanging owner cursors. The dialer checks once
     // afterwards to catch edits made during the initial invitation.
-    pub(crate) fn follow<'a>(&'a self, conn: &'a Connection) -> impl Future<Output = ()> + 'a {
+    pub(crate) fn follow<'a>(
+        &'a self,
+        conn: &'a Connection,
+    ) -> impl Future<Output = Result<()>> + 'a {
         let mut changes = self.book.subscribe();
         async move {
             if conn.side().is_client() {
                 changes.mark_changed();
             }
-            while changes.changed().await.is_ok() {
-                let Ok((mut tx, rx)) = conn.open_bi().await else {
-                    break;
-                };
-                if tx.write_all(&[4]).await.is_err() {
-                    break;
+            loop {
+                changes.changed().await?;
+                let (mut tx, rx) = conn.open_bi().await?;
+                tx.write_all(&[4]).await?;
+                // A failed comparison must not strand the edit. The dialer
+                // can send a full invitation. Otherwise let the link reopen.
+                match self.compare(conn.remote_id(), tx, rx).await {
+                    Err(_) if conn.side().is_client() => self.offer(conn).await?,
+                    result => result?,
                 }
-                let _ = self.compare(conn.remote_id(), tx, rx).await;
             }
         }
     }

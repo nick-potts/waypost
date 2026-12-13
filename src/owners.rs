@@ -412,7 +412,7 @@ async fn sync(
     rx.read_exact(&mut buf).await?;
     let result = tokio::select! {
         _ = roster.wait_for(|m| m.get(&name).is_none_or(|e| e.0 != id)) => Ok(()),
-        _ = async { directory.unwrap().await }, if directory.is_some() => Ok(()),
+        r = async { directory.unwrap().await }, if directory.is_some() => r,
         r = send(weak, tx, u64::from_be_bytes(buf)) => r,
         r = receive(weak, rx, &name, id, &link, after) => r,
     };
