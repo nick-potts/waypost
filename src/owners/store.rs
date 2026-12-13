@@ -1,4 +1,4 @@
-use super::{Change, Changes, Inner, MAX, Node};
+use super::{Change, Changes, Inner, Node};
 use anyhow::{Context, Result, ensure};
 use iroh::EndpointId;
 use rusqlite::{Connection as Db, OptionalExtension, Row, Transaction, TransactionBehavior};
@@ -180,7 +180,7 @@ impl Node {
                 deleted: value.is_none(),
                 value: value.unwrap_or_default(),
             };
-            ensure!(serde_json::to_vec(&c)?.len() <= MAX, "oversize");
+            c.check_size()?;
             arrived += 1;
             save(&tx, id, &c, arrived)?;
             out.push(c);

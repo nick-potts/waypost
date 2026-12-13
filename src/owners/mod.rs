@@ -34,6 +34,15 @@ pub struct Change {
     pub deleted: bool,
 }
 
+impl Change {
+    /// Check the encoded owner frame before accepting an import. Set the
+    /// version to u64::MAX to allow for all future sequence numbers.
+    pub fn check_size(&self) -> Result<()> {
+        ensure!(serde_json::to_vec(self)?.len() <= MAX, "oversize");
+        Ok(())
+    }
+}
+
 /// Entries newer than a cursor. Pass `cursor` and `members` back to wait
 /// for the next batch. Drop entries whose owner left `members`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
