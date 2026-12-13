@@ -25,10 +25,14 @@ grant. It orders membership edits only. Keep the signing key and latest
 list together. Rolling both back or using two administrative copies breaks
 that assumption.
 
-One task follows each remote owner. It exchanges directories on
-connection and resumes after the last stored sequence. A separate
-introduction on directory edits reaches connected members even when only
-reader permissions change. Embedded hosts may supply their own membership
+One task follows each remote owner. On connection the machines exchange
+signed directories and resume after the last stored sequence. On an edit
+they compare revisions over the same connection. Only a machine with an
+older revision needs the signed list. Changing a reader's permissions
+leaves owner subscriptions in place. Failed dials back off for up to five
+seconds. A returning owner can still connect immediately.
+
+Embedded hosts may supply their own membership
 via `Node::attach` and `set_peers`. Register the handler on the existing
 endpoint alongside the application's protocols. Use `Node::bind` if
 Waypost should manage an endpoint on its own. Both paths use the

@@ -233,6 +233,8 @@ has yet to publish.
 
 Things to know:
 
+- Publishing the same value again returns its existing version. Watchers
+  keep waiting for a change.
 - You may skip values in between. You always end up with the latest.
 - Only B can publish B's topics. The sender is checked against the
   signed list, not trusted from the message.
