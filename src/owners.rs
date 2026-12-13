@@ -267,6 +267,27 @@ impl Node {
             }
         });
     }
+    /// Open an authenticated application stream on a live machine link.
+    pub async fn dial_peer(&self, name: &str, app: tokio::net::UnixStream) -> Result<()> {
+        let server = self
+            .0
+            .server
+            .as_ref()
+            .context("application manages members")?;
+        let conn = self
+            .0
+            .live
+            .borrow()
+            .get(name)
+            .cloned()
+            .context("peer is offline")?;
+        let (mut tx, rx) = conn.open_bi().await?;
+        tx.write_all(&[5]).await?;
+        server
+            .peer(conn.remote_id(), tx, rx, Some((name, app)))
+            .await
+    }
+
     /// The operator's assignment for every admitted machine, including self.
     /// Pass zero to read immediately, or the last revision to wait for a change.
     pub async fn assignments(&self, after: u64) -> Result<(u64, BTreeMap<String, String>)> {
