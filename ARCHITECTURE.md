@@ -179,8 +179,9 @@ iproute2, Python 3 and a private network namespace per sample.
 
 ## Visitors with a separate client key
 
-An embedded application can use [readers](src/readers.rs) on its own
-protocol. Each client process opens a fresh Iroh endpoint. Its first
+An embedded application can use [waypost-readers](readers/src/lib.rs) on its
+own protocol. It depends only on Iroh and Tokio. The full crate exports
+the same API as `waypost::readers`. Each client process opens a fresh Iroh endpoint. Its first
 stream proves that the client holds a signing key. Both ends bind that
 proof to the connection and the application's protocol label.
 
@@ -194,6 +195,15 @@ grant changes, expires or loses its policy owner, Waypost drops that
 future. Give each approval a distinct identity. Use the same monotonic
 deadline for every lookup of a temporary grant. A read must yield and
 must not start detached work that can outlive the visit.
+
+## Reading a single owner
+
+`Node::view` returns the values this machine currently holds for one
+owner and topic. Keep its version and pass it back on the next read.
+A change on any topic of that owner can advance the version. Reset it
+when an owner changes keys. Separate entries can arrive separately.
+An application that needs an entire batch must verify its contents
+before acting on it.
 
 ## Publishing from an embedded SQLite database
 

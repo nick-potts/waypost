@@ -3272,6 +3272,15 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "waypost-readers",
+]
+
+[[package]]
+name = "waypost-readers"
+version = "0.1.0"
+dependencies = [
+ "iroh",
+ "tokio",
 ]
 
 [[package]]
