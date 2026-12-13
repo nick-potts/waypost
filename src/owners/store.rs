@@ -98,18 +98,42 @@ impl Node {
     /// Make this machine's entries under `topic` exactly `entries`. Only
     /// added, changed and removed keys travel.
     pub fn replace(&self, topic: &str, entries: &BTreeMap<String, String>) -> Result<Vec<Change>> {
+        self.replace_with(topic, entries, |value| Some(value.as_str()))
+    }
+
+    /// Publish a complete list after inspecting its entries independently.
+    /// A listed but unreadable key (`None`) keeps its last value, even across
+    /// restarts. An absent key is withdrawn. Skip this call if listing failed.
+    pub fn observe(
+        &self,
+        topic: &str,
+        entries: &BTreeMap<String, Option<String>>,
+    ) -> Result<Vec<Change>> {
+        self.replace_with(topic, entries, Option::as_deref)
+    }
+
+    fn replace_with<V>(
+        &self,
+        topic: &str,
+        entries: &BTreeMap<String, V>,
+        read: impl Fn(&V) -> Option<&str>,
+    ) -> Result<Vec<Change>> {
         self.write(topic, |current| {
             let removed = current
                 .iter()
                 .filter(|(k, c)| !c.deleted && !entries.contains_key(*k))
                 .map(|(k, _)| (k.clone(), None));
-            let set = entries
-                .iter()
-                .filter(|(k, v)| current.get(*k).is_none_or(|c| c.deleted || c.value != **v))
-                .map(|(k, v)| (k.clone(), Some(v.clone())));
+            let set = entries.iter().filter_map(|(key, entry)| {
+                let value = read(entry)?;
+                current
+                    .get(key)
+                    .is_none_or(|c| c.deleted || c.value != value)
+                    .then(|| (key.clone(), Some(value.to_owned())))
+            });
             removed.chain(set).collect()
         })
     }
+
     fn write(
         &self,
         topic: &str,

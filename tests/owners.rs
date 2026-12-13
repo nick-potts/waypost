@@ -94,8 +94,16 @@ async fn replace_sends_only_what_changed() -> Result<()> {
             seen.cursor = more.cursor;
         }
 
-        // One changed and one removed key travel. The unchanged key does not.
-        let second = a.replace("containers", &entries(&[("web", "down"), ("cache", "up")]))?;
+        // A failed inspection keeps the cache. An absent database is withdrawn.
+        let inspected = BTreeMap::from([
+            ("web".into(), Some("down".into())),
+            ("cache".into(), None),
+            ("new".into(), None),
+        ]);
+        let second = a.observe("containers", &inspected)?;
+        assert!(a.observe("containers", &inspected)?.is_empty());
+        assert_eq!(a.get("a", "containers", "cache")?.unwrap().value, "up");
+        assert!(a.get("a", "containers", "new")?.is_none());
         assert_eq!(second.len(), 2);
         assert!(second.iter().any(|c| c.key == "db" && c.deleted));
         let mut got = Vec::new();
