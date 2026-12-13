@@ -21,6 +21,7 @@ use tokio::sync::watch;
 
 type Peers = BTreeMap<String, (EndpointId, SocketAddr)>;
 const MAX: usize = 4 << 20;
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Change {
     pub owner: String,
@@ -174,19 +175,37 @@ impl Node {
                     if backup {
                         tokio::time::sleep(Duration::from_millis(100)).await;
                     }
+                    let first = Duration::from_millis(if backup { 600 } else { 300 });
+                    let mut delay = first;
                     loop {
                         while live.borrow_and_update().contains_key(&name) {
+                            // The peer reached us, so it is up again.
+                            delay = first;
                             if live.changed().await.is_err() {
                                 return;
                             }
                         }
-                        if let Err(err) = connect(&weak, &ep, id, addr).await
+                        let result = match dial(&weak, &ep, id, addr).await {
+                            Ok(conn) => {
+                                delay = first;
+                                follow_owner(&weak, id, conn).await
+                            }
+                            // An offline machine costs one dial per backoff period.
+                            Err(err) => {
+                                delay = (delay * 2).min(MAX_BACKOFF);
+                                Err(err)
+                            }
+                        };
+                        if let Err(err) = result
                             && std::env::var_os("WAYPOST_DEBUG").is_some()
                         {
                             eprintln!("lost observation stream from {name} ({addr}): {err:#}");
                         }
-                        tokio::time::sleep(Duration::from_millis(if backup { 600 } else { 300 }))
-                            .await;
+                        // Wake early if the peer dials in while we wait.
+                        tokio::select! {
+                            _ = tokio::time::sleep(delay) => {}
+                            _ = live.wait_for(|p| p.contains_key(&name)) => {}
+                        }
                     }
                 };
                 tokio::select! {_=changes.changed()=>{},_=follow=>{}}
@@ -239,6 +258,12 @@ impl Node {
     pub fn publish(&self, name: &str, value: &str) -> Result<Change> {
         let db = self.0.db.lock().unwrap();
         let key = self.0.ep.id();
+        // Republishing the same value sends nothing to the other machines.
+        if let Some(c) = read(&db, key, self.name(), Some(name), 0)?
+            && c.value == value
+        {
+            return Ok(c);
+        }
         let c = Change {
             owner: self.name().into(),
             name: name.into(),
@@ -396,12 +421,12 @@ async fn send(weak: &Weak<Inner>, mut tx: SendStream, mut after: u64) -> Result<
         }
     }
 }
-async fn connect(
+async fn dial(
     weak: &Weak<Inner>,
     ep: &Endpoint,
     id: EndpointId,
     addr: SocketAddr,
-) -> Result<()> {
+) -> Result<Connection> {
     // Negotiate the owner link timeout without changing an attached
     // endpoint's idle policy for application protocols.
     let opts = ConnectOptions::new().with_transport_config(direct::transport()?);
@@ -414,6 +439,9 @@ async fn connect(
     })
     .await
     .context("owner dial timed out")??;
+    Ok(conn)
+}
+async fn follow_owner(weak: &Weak<Inner>, id: EndpointId, conn: Connection) -> Result<()> {
     // The peer can finish its subscription while this dial is in flight.
     if current(weak)?
         .live

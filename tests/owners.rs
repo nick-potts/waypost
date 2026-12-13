@@ -30,6 +30,8 @@ async fn owners() -> Result<()> {
         b.publish("cpu", "3")?;
         let disk = b.publish("disk", "200")?;
         let cpu = b.publish("cpu", "4")?;
+        // An identical value keeps its version, so nothing new is sent.
+        assert_eq!(b.publish("cpu", "4")?, cpu);
         a.set_peers(bs)?;
         // Seeing the last write means we saw every intervening topic,
         // even if an intermediate value for cpu was skipped.
