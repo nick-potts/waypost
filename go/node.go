@@ -13,11 +13,23 @@ type Node struct{ socket string }
 
 func Open(socket string) *Node { return &Node{socket} }
 
+// Change is one owner's entry under a topic. A deleted entry keeps its
+// version so every reader learns about the removal.
 type Change struct {
 	Owner   string `json:"owner"`
-	Name    string `json:"name"`
+	Topic   string `json:"topic"`
+	Key     string `json:"key"`
 	Version uint64 `json:"version"`
 	Value   string `json:"value"`
+	Deleted bool   `json:"deleted"`
+}
+
+// Changes holds entries newer than a cursor. Pass it to Changes again to
+// wait for the next batch. Drop entries whose owner left Members.
+type Changes struct {
+	Cursor  uint64   `json:"cursor"`
+	Members []string `json:"members"`
+	Changes []Change `json:"changes"`
 }
 type request map[string]any
 
@@ -50,16 +62,38 @@ func (n *Node) call(ctx context.Context, req request, out any) error {
 	}
 	return json.Unmarshal(reply.Result, out)
 }
-func (n *Node) Publish(ctx context.Context, name, value string) (c Change, err error) {
-	err = n.call(ctx, request{"op": "publish", "name": name, "value": value}, &c)
+
+// Set writes one entry owned by this machine. An identical value sends nothing.
+func (n *Node) Set(ctx context.Context, topic, key, value string) (c Change, err error) {
+	err = n.call(ctx, request{"op": "set", "topic": topic, "key": key, "value": value}, &c)
 	return
 }
-func (n *Node) Snapshot(ctx context.Context, owner, name string) (c *Change, err error) {
-	err = n.call(ctx, request{"op": "snapshot", "owner": owner, "name": name}, &c)
+
+// Delete removes one entry owned by this machine. It returns nil if the entry didn't exist.
+func (n *Node) Delete(ctx context.Context, topic, key string) (c *Change, err error) {
+	err = n.call(ctx, request{"op": "delete", "topic": topic, "key": key}, &c)
 	return
 }
-func (n *Node) Next(ctx context.Context, owner, name string, after uint64) (c Change, err error) {
-	err = n.call(ctx, request{"op": "next", "owner": owner, "name": name, "after": after}, &c)
+
+// Replace makes this machine's entries under topic exactly entries. Only
+// added, changed and removed keys travel to other machines.
+func (n *Node) Replace(ctx context.Context, topic string, entries map[string]string) (changed []Change, err error) {
+	if entries == nil {
+		entries = map[string]string{}
+	}
+	err = n.call(ctx, request{"op": "replace", "topic": topic, "entries": entries}, &changed)
+	return
+}
+
+// Get returns the current entry, or nil if it doesn't exist.
+func (n *Node) Get(ctx context.Context, owner, topic, key string) (c *Change, err error) {
+	err = n.call(ctx, request{"op": "get", "owner": owner, "topic": topic, "key": key}, &c)
+	return
+}
+
+// Next waits for the first change from owner under topic after version after.
+func (n *Node) Next(ctx context.Context, owner, topic string, after uint64) (c Change, err error) {
+	err = n.call(ctx, request{"op": "next", "owner": owner, "topic": topic, "after": after}, &c)
 	return
 }
 func (n *Node) Identity(ctx context.Context) (id string, err error) {
@@ -90,15 +124,16 @@ func (n *Node) Directory(ctx context.Context) (names []string, err error) {
 	return
 }
 
-// Changes returns the current membership and observations newer than known.
-// It waits when both are unchanged. Include absent observations at version zero.
-func (n *Node) Changes(ctx context.Context, name string, known map[string]uint64) ([]string, []Change, error) {
-	var result struct {
-		Members []string
-		Changes []Change
+// Changes returns every member's entries under topic, this machine included.
+// Pass nil for a snapshot. Pass the previous result to wait for anything newer.
+func (n *Node) Changes(ctx context.Context, topic string, previous *Changes) (result Changes, err error) {
+	req := request{"op": "changes", "topic": topic}
+	if previous != nil {
+		req["cursor"] = previous.Cursor
+		req["members"] = previous.Members
 	}
-	err := n.call(ctx, request{"op": "changes", "name": name, "known": known}, &result)
-	return result.Members, result.Changes, err
+	err = n.call(ctx, req, &result)
+	return
 }
 
 // RTTs returns the selected Iroh path's current estimate for each connected peer.

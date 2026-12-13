@@ -1,0 +1,6 @@
+{"binary": "1cea8f2", "machines": 10, "seconds": 20, "idle_bytes": 61316, "per_machine_bytes_per_s": 306.58000000000004, "edit_bytes": 3558055, "edit_spread_ms": 41.469234973192215}
+{"binary": "7e78fe0+", "machines": 10, "seconds": 20, "idle_bytes": 24748, "per_machine_bytes_per_s": 123.74000000000001, "edit_bytes": 199658, "edit_spread_ms": 2.342722029425204}
+{"binary": "1cea8f2", "machines": 10, "seconds": 20, "idle_bytes": 60341, "per_machine_bytes_per_s": 301.70500000000004, "edit_bytes": 3581384, "edit_spread_ms": 47.196823987178504}
+{"binary": "7e78fe0+", "machines": 10, "seconds": 20, "idle_bytes": 23985, "per_machine_bytes_per_s": 119.925, "edit_bytes": 188141, "edit_spread_ms": 3.9325340185314417}
+{"binary": "1cea8f2", "machines": 10, "seconds": 20, "idle_bytes": 60634, "per_machine_bytes_per_s": 303.16999999999996, "edit_bytes": 3563789, "edit_spread_ms": 70.20926207769662}
+{"binary": "7e78fe0+", "machines": 10, "seconds": 20, "idle_bytes": 24516, "per_machine_bytes_per_s": 122.58, "edit_bytes": 208516, "edit_spread_ms": 12.788042076863348}

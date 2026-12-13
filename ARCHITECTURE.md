@@ -3,7 +3,7 @@
 The caller chooses a machine. The machine owns the answer. The only fact
 all participants must agree on eventually is which keys the administrator
 admitted. Every visit uses a signed directory and a key. Machines also store
-a SQLite cache of the last observation per owner and topic.
+a SQLite cache of the latest entry per owner, topic and key.
 
 ## What crossed the boundary
 
@@ -26,16 +26,22 @@ list together. Rolling both back or using two administrative copies breaks
 that assumption.
 
 One task follows each remote owner. It exchanges directories on
-connection and resumes after the last stored sequence. A separate
-introduction on directory edits reaches connected members even when only
-reader permissions change. Embedded hosts may supply their own membership
+connection and resumes after the last stored sequence. Admitting or
+removing one machine starts or stops only that machine's task, so an
+edit never redials the network. A directory edit travels over the owner
+links already open, in either direction. Each side first sends its
+revision, and only a side that is behind receives the signed list.
+This reaches connected members even when only reader permissions change.
+A machine that cannot be reached is redialled with backoff up to 30 seconds.
+Embedded hosts may supply their own membership
 via `Node::attach` and `set_peers`. Register the handler on the existing
 endpoint alongside the application's protocols. Use `Node::bind` if
 Waypost should manage an endpoint on its own. Both paths use the
 same owner handler and omit directory exchange and the local application
-listener. Owner connections use a short idle timeout so a silent owner
-disappears promptly without imposing the same timeout on unrelated
-application protocols. Existing streams can outlive revocation. A partition
+listener. Owner connections ping every 5 seconds and drop a silent owner after 15
+seconds. Every machine holds a link to every other, so this interval sets
+the idle traffic. An attached endpoint keeps its own policy for
+unrelated application protocols. Existing streams can outlive revocation. A partition
 delays removal. Machines need a direct path or the optional relay.
 Public NAT traversal, key rotation and initial key exchange remain untested.
 
@@ -74,8 +80,8 @@ A disconnected reader can see its own cached copy. It cannot supply
 another reader on the owner's behalf. A machine authenticates each
 publisher directly. Persist the key and database together. Losing only
 the database can strand readers ahead of the restored publisher.
-Use fresh names and keys after a loss. A topic is one replaceable value
-up to 4 MiB including framing JSON. Empty values can represent withdrawals.
+Use fresh names and keys after a loss. Each entry is one replaceable value up to 4 MiB
+including framing JSON. A deletion keeps its version so readers learn of it.
 Every machine member receives all machine topics. Expose selected views
 to a reader through the read socket.
 

@@ -17,8 +17,10 @@ enum Request {
         after: u64,
     },
     Changes {
-        name: String,
-        known: std::collections::BTreeMap<String, u64>,
+        topic: String,
+        #[serde(default)]
+        cursor: u64,
+        members: Option<Vec<String>>,
     },
     Directory {
         previous: Option<Vec<String>>,
@@ -26,27 +28,38 @@ enum Request {
     Peers {
         previous: Option<Vec<String>>,
     },
-    Publish {
-        name: String,
+    Set {
+        topic: String,
+        key: String,
         value: String,
     },
-    Snapshot {
+    Delete {
+        topic: String,
+        key: String,
+    },
+    Replace {
+        topic: String,
+        entries: std::collections::BTreeMap<String, String>,
+    },
+    Get {
         owner: String,
-        name: String,
+        topic: String,
+        key: String,
     },
     Next {
         owner: String,
-        name: String,
+        topic: String,
         after: u64,
     },
 }
 async fn answer(n: Node, line: &[u8]) -> Result<Value> {
     use Request::*;
     Ok(match serde_json::from_slice(line)? {
-        Changes { name, known } => {
-            let (members, changes) = n.changes(&name, &known).await?;
-            json!({"members":members,"changes":changes})
-        }
+        Changes {
+            topic,
+            cursor,
+            members,
+        } => json!(n.changes(&topic, cursor, members.as_deref()).await?),
         Rtts => json!(
             n.rtts()
                 .into_iter()
@@ -60,9 +73,15 @@ async fn answer(n: Node, line: &[u8]) -> Result<Value> {
         Identity => json!(n.name()),
         Directory { previous } => json!(n.directory(previous).await),
         Peers { previous } => json!(n.peers(previous).await),
-        Snapshot { owner, name } => json!(n.snapshot(&owner, &name)?),
-        Next { owner, name, after } => json!(n.next(&owner, &name, after).await?),
-        Publish { name, value } => json!(n.publish(&name, &value)?),
+        Get { owner, topic, key } => json!(n.get(&owner, &topic, &key)?),
+        Next {
+            owner,
+            topic,
+            after,
+        } => json!(n.next(&owner, &topic, after).await?),
+        Set { topic, key, value } => json!(n.set(&topic, &key, &value)?),
+        Delete { topic, key } => json!(n.delete(&topic, &key)?),
+        Replace { topic, entries } => json!(n.replace(&topic, &entries)?),
     })
 }
 async fn handle(n: Node, mut stream: UnixStream) -> Result<()> {

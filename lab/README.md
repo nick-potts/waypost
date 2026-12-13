@@ -172,3 +172,35 @@ evidence that a relay can repair an arbitrary partial path.
 [Local persistence comparison](storage/README.md) runs the same concurrent
 owners against SQLite, one file per owner and one file per topic. It also
 checks every saved value after killing every process.
+
+## What an idle mesh and one edit cost
+
+[lab/mesh.py](mesh.py) starts ten machines from one invitation and waits
+until every pair is caught up. It counts loopback bytes over 20 idle
+seconds. It then admits an eleventh machine that never starts, hands
+the edit to one member by visiting it, and counts all bytes from the
+visit until five seconds after every member lists the newcomer. That
+window includes the visit itself and the dials toward the absent machine.
+
+```sh
+cargo build --release --locked --bin post
+sudo unshare -n sh -ec '
+ ip link set lo up
+ exec runuser -u "$1" -- env POST=target/release/post python3 lab/mesh.py 10 20
+' sh "$(id -un)"
+```
+
+[Three alternating pairs](mesh.jsonl) compare 1cea8f2 with this change.
+
+| Ten machines, median of three | 1cea8f2 | Incremental peers |
+|---|---:|---:|
+| Idle, bytes per machine per second | 303 | 123 |
+| One admission, all loopback bytes | 3.56 MB | 0.20 MB |
+
+The idle drop follows the keepalive interval, which went from 2 to 5
+seconds. Idle traffic still grows with the number of links. At 1cea8f2
+every edit restarted all 90 owner subscriptions and opened another 90
+connections to push the directory. Now only the newcomer's task starts,
+and the directory moves over existing links after a revision check.
+The propagation time in the samples starts after the visit returns, so
+it is not a measure of spread.

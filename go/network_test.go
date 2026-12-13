@@ -107,7 +107,7 @@ func TestAssignmentSurvivesAnOfflineOwner(t *testing.T) {
 	if err != nil || len(members) != 2 || members["a"] != "first" || members["b"] != "reserved" {
 		t.Fatal(members, err)
 	}
-	if _, err := node.Publish(ctx, "assignment", "changed"); err != nil {
+	if _, err := node.Set(ctx, "assignment", "", "changed"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := Remove(ctx, admin, "b"); err != nil {

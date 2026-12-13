@@ -23,6 +23,9 @@ use tokio::{
     time::timeout,
 };
 
+// A signed directory for a few thousand machines.
+const DIRECTORY: usize = 8 << 20;
+
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 #[serde(rename_all = "lowercase")]
 enum Role {
@@ -203,8 +206,10 @@ fn edit(dir: &Path, change: Option<&str>, args: &[String], assignment: &str) -> 
 }
 pub(crate) fn transport() -> Result<iroh::endpoint::QuicTransportConfig> {
     Ok(iroh::endpoint::QuicTransportConfig::builder()
-        .max_idle_timeout(Some(Duration::from_secs(5).try_into()?))
-        .keep_alive_interval(Duration::from_secs(2))
+        // Every machine holds a link to every other, so keepalives grow with
+        // the network. A silent machine still drops out within 15 seconds.
+        .max_idle_timeout(Some(Duration::from_secs(15).try_into()?))
+        .keep_alive_interval(Duration::from_secs(5))
         .build())
 }
 
@@ -250,7 +255,7 @@ async fn exchange(conn: &Connection, admin: EndpointId, offer: Option<&Invite>) 
         tx.write_all(&serde_json::to_vec(book)?).await?;
     }
     tx.finish()?;
-    let reply = timeout(Duration::from_secs(5), rx.read_to_end(1024 * 1024)).await??;
+    let reply = timeout(Duration::from_secs(5), rx.read_to_end(DIRECTORY)).await??;
     ensure!(
         !reply.is_empty(),
         "entry returned no directory. Check membership and connectivity"
@@ -414,11 +419,28 @@ impl Server {
         }
         Ok(())
     }
+    /// Compare revisions on an existing link. Only the side that is behind
+    /// receives the signed directory.
     pub(crate) async fn refresh(&self, conn: &Connection) -> Result<()> {
         let book = self.book.borrow().clone();
-        self.learn(exchange(conn, book.directory.admin, Some(&book)).await?)
+        let (mut tx, mut rx) = conn.open_bi().await?;
+        tx.write_all(&[4]).await?;
+        tx.write_all(&book.directory.revision.to_be_bytes()).await?;
+        let mut theirs = [0; 8];
+        timeout(Duration::from_secs(5), rx.read_exact(&mut theirs)).await??;
+        let theirs = u64::from_be_bytes(theirs);
+        if theirs > book.directory.revision {
+            let bytes = timeout(Duration::from_secs(5), rx.read_to_end(DIRECTORY)).await??;
+            self.learn(Invite::parse(&bytes)?)?;
+        } else if theirs < book.directory.revision {
+            tx.write_all(&serde_json::to_vec(&book)?).await?;
+        }
+        tx.finish()?;
+        let _ = tx.stopped().await;
+        Ok(())
     }
 
+    /// Report the machine list now and after each directory edit.
     pub(crate) async fn introduce(
         self: Arc<Self>,
         ep: Endpoint,
@@ -428,18 +450,6 @@ impl Server {
         loop {
             refresh(self.members());
             tokio::select! {_=ep.closed()=>break,r=changes.changed()=>if r.is_err(){break}}
-            // A reader-only change doesn't restart the owner subscriptions.
-            for (_, (id, addr)) in self.members() {
-                if id == self.id {
-                    continue;
-                }
-                let (server, ep) = (self.clone(), ep.clone());
-                tokio::spawn(async move {
-                    if let Ok(conn) = ep.connect(target(id, addr, server.relay()), ALPN).await {
-                        let _ = server.refresh(&conn).await;
-                    }
-                });
-            }
         }
     }
 
@@ -450,8 +460,28 @@ impl Server {
         mut tx: iroh::endpoint::SendStream,
         mut rx: iroh::endpoint::RecvStream,
     ) -> Result<()> {
+        if op == [4] {
+            let mut theirs = [0; 8];
+            rx.read_exact(&mut theirs).await?;
+            let theirs = u64::from_be_bytes(theirs);
+            let book = {
+                let book = self.book.borrow();
+                book.directory.role(peer)?;
+                book.directory.machine(self.id)?;
+                book.clone()
+            };
+            tx.write_all(&book.directory.revision.to_be_bytes()).await?;
+            if book.directory.revision > theirs {
+                tx.write_all(&serde_json::to_vec(&book)?).await?;
+            }
+            tx.finish()?;
+            if theirs > book.directory.revision {
+                self.learn(Invite::parse(&rx.read_to_end(DIRECTORY).await?)?)?;
+            }
+            return Ok(());
+        }
         if op == [0] {
-            let bytes = rx.read_to_end(1024 * 1024).await?;
+            let bytes = rx.read_to_end(DIRECTORY).await?;
             if !bytes.is_empty() {
                 self.learn(Invite::parse(&bytes)?)?;
             }

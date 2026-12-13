@@ -39,9 +39,9 @@ async def run(root):
 
     async def confirmed(owner, name, value):
         begin = time.monotonic()
-        c = await rpc(owner, "publish", name=name, value=value)
-        assert c["owner"] == owner.name and c["name"] == name and c["value"] == value
-        reads = [rpc(h, "next", owner=owner.name, name=name, after=c["version"] - 1)
+        c = await rpc(owner, "set", topic=name, key="", value=value)
+        assert c["owner"] == owner.name and c["topic"] == name and c["value"] == value
+        reads = [rpc(h, "next", owner=owner.name, topic=name, after=c["version"] - 1)
                  for h in hosts if h != owner]
         assert all(got == c for got in await a.gather(*reads))
         return 1000 * (time.monotonic() - begin)
@@ -66,8 +66,9 @@ async def run(root):
             await start(h)
             for owner in hosts:
                 for name, value, version in (("inventory", large, 1), ("name", f"{owner.name}-11", 14)):
-                    got = await rpc(h, "snapshot", owner=owner.name, name=name)
-                    assert got == dict(name=name, owner=owner.name, value=value, version=version)
+                    got = await rpc(h, "get", owner=owner.name, topic=name, key="")
+                    assert got == dict(topic=name, key="", owner=owner.name, value=value,
+                                       version=version, deleted=False)
             await stop(h)
         print(json.dumps(dict(arm=post.name, writes=written, changes=len(times),
                               p50_ms=statistics.median(times), p95_ms=sorted(times)[-2])), flush=True)

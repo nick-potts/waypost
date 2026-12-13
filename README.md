@@ -138,34 +138,49 @@ where direct streams fall short and the earlier replica at 19bcc8c.
 
 ## Observe a machine without a second network
 
-A machine publishes the latest value of each named observation. Only
-another machine can follow it. A disconnected peer keeps its last copy.
-On reconnection the two owners exchange only changes since the last
-version received. A reader can skip intermediate values. The name
-identifies the writer in the trusted directory, never in the payload.
+Each machine owns a set of entries under each topic, such as one entry
+per container. Only the owner can write them. Every other machine keeps
+a copy, including after the owner goes offline. When anything changes,
+only the changed entries travel. A reader can skip intermediate values.
+The name identifies the writer in the trusted directory, never in the
+payload.
 
 ```rust
 let node = waypost::Node::open(dir).await?;
-node.publish("inventory", "[]")?;
-let first = node.next("b", "inventory", 0).await?;
-let newer = node.next("b", "inventory", first.version).await?;
+// Hand over the whole state. Only added, changed and removed keys are sent.
+node.replace("containers", &BTreeMap::from([("web".into(), "running".into())]))?;
+node.set("containers", "db", "starting")?;
+node.delete("containers", "db")?;
+
+// Every machine's entries, this one included. Then wait for anything newer.
+let mut view = node.changes("containers", 0, None).await?;
+loop {
+    view = node.changes("containers", view.cursor, Some(&view.members)).await?;
+    for c in &view.changes { /* c.owner, c.key, c.value, c.deleted */ }
+}
 ```
 
 ```go
 node := waypost.Open(filepath.Join(dir, "node.sock"))
-_, err := node.Publish(ctx, "inventory", "[]")
+_, err := node.Replace(ctx, "containers", map[string]string{"web": "running"})
 if err != nil { return err }
-first, err := node.Next(ctx, "b", "inventory", 0)
-if err != nil { return err }
-newer, err := node.Next(ctx, "b", "inventory", first.Version)
+view, err := node.Changes(ctx, "containers", nil)
+for err == nil {
+	// view.Changes holds new entries, view.Members the current machines.
+	view, err = node.Changes(ctx, "containers", &view)
+}
 ```
 
-Use the ordinary application stream for commands requiring a reply.
-Removing a member makes its cached observations inaccessible. A new
-key with the same name starts a new history. Restart the watch at zero.
+Setting an identical value sends nothing. A deleted entry arrives with
+`deleted` set, so readers can drop it. Drop all entries whose owner leaves
+`members`. `get` reads one entry and `next` waits for one owner's next
+change under a topic.
 
-The directory and changes feed list other machines. Read your own value
-with snapshot. A successful dial can still end in EOF before the first
+Use the ordinary application stream for commands requiring a reply.
+Removing a member makes its cached entries inaccessible. A new key with
+the same name starts a new history. Restart the watch at zero.
+
+The directory lists other machines. A successful dial can still end in EOF before the first
 reply, including after revocation. Treat only a complete response as
 confirmation. To edit one member, use `post admit DIR NAME KEY IP:PORT
 machine` or `post remove DIR NAME`, then visit a remaining member. The Go
@@ -189,7 +204,7 @@ let router = iroh::protocol::Router::builder(endpoint)
     .accept(waypost::ALPN, node.protocol())
     .accept(b"app/1", app)
     .spawn();
-node.publish("inventory", "[]")?;
+node.set("inventory", "self", "[]")?;
 // Serve the application here.
 router.shutdown().await?;
 ```

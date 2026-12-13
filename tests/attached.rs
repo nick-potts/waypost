@@ -45,7 +45,7 @@ async fn one_endpoint_can_serve_an_application_beside_owner_updates() -> Result<
         };
         owner.set_peers(BTreeMap::from([("b".into(), (b.id(), *ab))]))?;
         reader.set_peers(BTreeMap::from([("a".into(), (a.id(), *aa))]))?;
-        owner.publish("app", "ready")?;
+        owner.set("app", "state", "ready")?;
         assert_eq!(reader.next("a", "app", 0).await?.value, "ready");
         let echo = b
             .connect(EndpointAddr::new(a.id()).with_ip_addr(*aa), b"echo/1")
@@ -54,7 +54,7 @@ async fn one_endpoint_can_serve_an_application_beside_owner_updates() -> Result<
         tx.write_all(b"ping").await?;
         tx.finish()?;
         assert_eq!(rx.read_to_end(4).await?, b"ping");
-        reader.publish("reply", "done")?;
+        reader.set("reply", "state", "done")?;
         assert_eq!(owner.next("b", "reply", 0).await?.value, "done");
         for (_, _, _, router) in peers {
             router.shutdown().await?;
