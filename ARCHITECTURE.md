@@ -176,3 +176,21 @@ binary. Build 91ef42e in the main clone with cargo build --locked --bin post.
 Run the current [lab/direct.sh](lab/direct.sh) with the saved binary as
 its argument and 91ef42e at target/debug/post. Use Linux with sudo,
 iproute2, Python 3 and a private network namespace per sample.
+
+## Visitors with a separate client key
+
+An embedded application can use [readers](src/readers.rs) on its own
+protocol. Each client process opens a fresh Iroh endpoint. Its first
+stream proves that the client holds a signing key. Both ends bind that
+proof to the connection and the application's protocol label.
+
+The host supplies the approved records of this server through a watch
+receiver. It can verify a device approval with a passkey before writing
+that record. Reader access never enrolls a machine or opens owner
+replication. The host chooses the fields the visitor may see.
+
+Run the read and its writes to the stream inside `Visitor::read`. When a
+grant changes, expires or loses its policy owner, Waypost drops that
+future. Give each approval a distinct identity. Use the same monotonic
+deadline for every lookup of a temporary grant. A read must yield and
+must not start detached work that can outlive the visit.
