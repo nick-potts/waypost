@@ -100,6 +100,14 @@ fn secret(dir: &Path) -> Result<SecretKey> {
             .map_err(|_| anyhow::anyhow!("invalid key"))?,
     ))
 }
+
+/// Read the signed machine directory without contacting a peer.
+pub fn local_assignments(dir: &Path) -> Result<BTreeMap<String, String>> {
+    let book = Invite::load(dir)?;
+    book.directory.role(secret(dir)?.public())?;
+    Ok(book.directory.assignments())
+}
+
 pub fn key(dir: &Path) -> Result<EndpointId> {
     fs::DirBuilder::new()
         .recursive(true)

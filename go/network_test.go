@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -71,6 +72,41 @@ func admitLocal(t *testing.T, ctx context.Context, admin, dir, name, assignment 
 		t.Fatal(err)
 	}
 	return data
+}
+
+func TestLocalAssignments(t *testing.T) {
+	if _, err := exec.LookPath("post"); err != nil {
+		t.Skip("put post on PATH")
+	}
+	ctx := context.Background()
+	admin, reader := t.TempDir(), t.TempDir()
+	if _, err := Key(ctx, admin); err != nil {
+		t.Fatal(err)
+	}
+	admitLocal(t, ctx, admin, t.TempDir(), "west", "blue")
+	admitLocal(t, ctx, admin, t.TempDir(), "east", "green")
+	key, err := Key(ctx, reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	invite, err := Share(ctx, admin, "observer", key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(reader, "invite")
+	if err := os.WriteFile(path, invite, 0600); err != nil {
+		t.Fatal(err)
+	}
+	members, err := LocalAssignments(ctx, reader)
+	if err != nil || !maps.Equal(members, map[string]string{"east": "green", "west": "blue"}) {
+		t.Fatal(members, err)
+	}
+	if err := os.WriteFile(path, bytes.Replace(invite, []byte("east"), []byte("north"), 1), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LocalAssignments(ctx, reader); err == nil {
+		t.Fatal("accepted a modified invitation")
+	}
 }
 
 func TestAssignmentSurvivesAnOfflineOwner(t *testing.T) {

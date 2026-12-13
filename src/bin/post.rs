@@ -34,7 +34,7 @@ async fn main() -> Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     let dir = Path::new(
         args.get(1)
-            .context("post key|invite|join|serve|visit DIR ...")?,
+            .context("post key|assignments|invite|join|serve|visit DIR ...")?,
     );
     match args[0].as_str() {
         "reader" if args.len() == 3 => {
@@ -42,6 +42,10 @@ async fn main() -> Result<()> {
                 println!("{key}")
             }
         }
+        "assignments" => println!(
+            "{}",
+            serde_json::to_string(&direct::local_assignments(dir)?)?
+        ),
         "key" => println!("{}", direct::key(dir)?),
         "admit" if (6..=7).contains(&args.len()) => {
             println!("{}", direct::amend(dir, &args[2], Some(&args[3..]))?)

@@ -3,6 +3,7 @@ package waypost
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os/exec"
 )
@@ -20,6 +21,17 @@ func post(ctx context.Context, args ...string) ([]byte, error) {
 func Key(ctx context.Context, dir string) (string, error) {
 	b, err := post(ctx, "key", dir)
 	return string(b), err
+}
+
+// LocalAssignments reads the signed machine directory without contacting a peer.
+func LocalAssignments(ctx context.Context, dir string) (map[string]string, error) {
+	data, err := post(ctx, "assignments", dir)
+	if err != nil {
+		return nil, err
+	}
+	var machines map[string]string
+	err = json.Unmarshal(data, &machines)
+	return machines, err
 }
 
 // Admit signs the new directory and returns a public invitation for the machine.

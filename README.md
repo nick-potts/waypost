@@ -260,6 +260,11 @@ A CLI visit can read the same thing with `visit.Assignments()` (Go) or
 `session.assignments()` (Rust). It shows the list from when the visit
 started. Use `peers` to see who is connected right now.
 
+Before connecting, read the last signed list with `waypost.LocalAssignments(ctx, dir)`
+in Go or `waypost::direct::local_assignments(dir)?` in Rust. If your preferred
+machine is offline, you can pick another from this list. A visit always uses
+the machine you name.
+
 ## Already using Iroh?
 
 Plug Waypost into the endpoint you already have. You supply the member
