@@ -78,7 +78,7 @@ impl Node {
     /// Write one entry. An identical value sends nothing.
     pub fn set(&self, topic: &str, key: &str, value: &str) -> Result<Change> {
         let changed = self.write(topic, |current| match current.get(key) {
-            Some(c) if !c.deleted && c.value == value => vec![],
+            Some(held) if held == value => vec![],
             _ => vec![(key.to_owned(), Some(value.to_owned()))],
         })?;
         match changed.into_iter().next() {
@@ -91,9 +91,12 @@ impl Node {
     /// Remove one entry. Returns nothing if it didn't exist.
     pub fn delete(&self, topic: &str, key: &str) -> Result<Option<Change>> {
         Ok(self
-            .write(topic, |current| match current.get(key) {
-                Some(c) if !c.deleted => vec![(key.to_owned(), None)],
-                _ => vec![],
+            .write(topic, |current| {
+                if current.contains_key(key) {
+                    vec![(key.to_owned(), None)]
+                } else {
+                    vec![]
+                }
             })?
             .into_iter()
             .next())
@@ -127,21 +130,21 @@ impl Node {
     fn write(
         &self,
         topic: &str,
-        plan: impl FnOnce(&BTreeMap<String, Change>) -> Edits,
+        plan: impl FnOnce(&BTreeMap<String, String>) -> Edits,
     ) -> Result<Vec<Change>> {
         let (_, changes) = self.commit(topic, |_, current| Ok(((), plan(current))))?;
         Ok(changes)
     }
 
     /// Build a complete topic from application tables. The application's
-    /// writes and all changed entries commit together. The callback holds
-    /// the writer lock and must not call the Node.
+    /// writes and all changed entries commit together. The callback sees
+    /// the current live values, holds the writer lock and must not call the Node.
     pub fn publish<T>(
         &self,
         topic: &str,
         build: impl FnOnce(
             &Transaction<'_>,
-            &BTreeMap<String, Change>,
+            &BTreeMap<String, String>,
         ) -> Result<(T, BTreeMap<String, String>)>,
     ) -> Result<T> {
         let (result, _) = self.commit(topic, |tx, current| {
@@ -154,7 +157,7 @@ impl Node {
     fn commit<T>(
         &self,
         topic: &str,
-        plan: impl FnOnce(&Transaction<'_>, &BTreeMap<String, Change>) -> Result<(T, Edits)>,
+        plan: impl FnOnce(&Transaction<'_>, &BTreeMap<String, String>) -> Result<(T, Edits)>,
     ) -> Result<(T, Vec<Change>)> {
         let id = self.0.ep.id();
         let mut store = self.0.store.lock().unwrap();
@@ -163,7 +166,7 @@ impl Node {
         let tx = store
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let current = owned(&tx, id, self.name(), topic)?;
+        let current = values(&tx, id, topic)?;
         let (result, edits) = plan(&tx, &current)?;
         if edits.is_empty() {
             tx.commit()?;
@@ -213,11 +216,7 @@ impl Node {
         if version <= after {
             return Ok(None);
         }
-        let entries = owned(&store.db, id, owner, topic)?
-            .into_iter()
-            .filter(|(_, c)| !c.deleted)
-            .map(|(key, c)| (key, c.value))
-            .collect();
+        let entries = values(&store.db, id, topic)?;
         Ok(Some(super::View { version, entries }))
     }
     /// The current value of one entry, if it exists.
@@ -343,16 +342,13 @@ fn row(r: &Row, owner: &str) -> rusqlite::Result<Change> {
     })
 }
 
-fn owned(db: &Db, id: EndpointId, owner: &str, topic: &str) -> Result<BTreeMap<String, Change>> {
-    let mut q =
-        db.prepare_cached("SELECT topic,key,seq,value FROM entries WHERE owner=?1 AND topic=?2")?;
-    let rows = q.query_map((id.to_string(), topic), |r| row(r, owner))?;
-    let mut out = BTreeMap::new();
-    for c in rows {
-        let c = c?;
-        out.insert(c.key.clone(), c);
-    }
-    Ok(out)
+fn values(db: &Db, id: EndpointId, topic: &str) -> Result<BTreeMap<String, String>> {
+    Ok(db
+        .prepare_cached(
+            "SELECT key,value FROM entries WHERE owner=?1 AND topic=?2 AND value IS NOT NULL",
+        )?
+        .query_map((id.to_string(), topic), |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?)
 }
 // Returns whether the change was newer than what we held.
 fn save(db: &Db, id: EndpointId, c: &Change, arrived: u64) -> Result<bool> {
@@ -377,19 +373,19 @@ fn save(db: &Db, id: EndpointId, c: &Change, arrived: u64) -> Result<bool> {
 type Edits = Vec<(String, Option<String>)>;
 
 fn diff<V>(
-    current: &BTreeMap<String, Change>,
+    current: &BTreeMap<String, String>,
     entries: &BTreeMap<String, V>,
     read: impl Fn(&V) -> Option<&str>,
 ) -> Edits {
     let removed = current
-        .iter()
-        .filter(|(k, c)| !c.deleted && !entries.contains_key(*k))
-        .map(|(k, _)| (k.clone(), None));
+        .keys()
+        .filter(|k| !entries.contains_key(*k))
+        .map(|k| (k.clone(), None));
     let set = entries.iter().filter_map(|(key, entry)| {
         let value = read(entry)?;
         current
             .get(key)
-            .is_none_or(|c| c.deleted || c.value != value)
+            .is_none_or(|held| held != value)
             .then(|| (key.clone(), Some(value.to_owned())))
     });
     removed.chain(set).collect()

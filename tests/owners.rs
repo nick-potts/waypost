@@ -114,7 +114,6 @@ async fn replace_sends_only_what_changed() -> Result<()> {
         assert_eq!(before.entries.len(), 3);
         assert!(b.view("a", "containers", before.version)?.is_none());
 
-        // A failed inspection keeps the cache. An absent database is withdrawn.
         let inspected = BTreeMap::from([
             ("web".into(), Some("down".into())),
             ("cache".into(), None),
@@ -157,21 +156,25 @@ async fn replace_sends_only_what_changed() -> Result<()> {
         let members = seen.members.clone();
         let joined = b.changes("containers", cursor, Some(&members)).await?;
         assert_eq!(joined.members, ["a", "b", "c"]);
-        let snapshot = c.changes("containers", 0, None).await?;
-        let mut current = snapshot.changes;
-        while current.is_empty() {
-            current = c.changes("containers", 0, None).await?.changes;
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        while current.len() < 2 {
-            current = c.changes("containers", 0, None).await?.changes;
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        let mut current = c.changes("containers", 0, None).await?;
+        while current.changes.len() < 2 {
+            c.changes("containers", current.cursor, Some(&current.members))
+                .await?;
+            current = c.changes("containers", 0, None).await?;
         }
         let current: Vec<_> = current
+            .changes
             .iter()
             .map(|c| (c.key.as_str(), c.value.as_str()))
             .collect();
         assert_eq!(current, [("cache", "up"), ("web", "down")]);
+        let restored = entries(&[("db", "")]);
+        a.replace("containers", &restored)?;
+        assert!(a.replace("containers", &restored)?.is_empty());
+        assert_eq!(
+            a.view("a", "containers", fresh.version)?.unwrap().entries,
+            restored
+        );
         drop(nodes);
         std::fs::remove_dir_all(dir)?;
         Ok::<_, anyhow::Error>(())
