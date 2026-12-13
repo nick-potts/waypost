@@ -61,10 +61,10 @@ impl Directory {
             .map(|(name, m)| (name.clone(), m.assignment.clone()))
             .collect()
     }
-    fn machine(&self, id: EndpointId) -> Result<&Member> {
+    fn machine(&self, id: EndpointId) -> Result<(&String, &Member)> {
         self.members
-            .values()
-            .find(|m| m.key == id && m.role == Role::Machine)
+            .iter()
+            .find(|(_, m)| m.key == id && m.role == Role::Machine)
             .context("not a serving member")
     }
     fn message(&self) -> Vec<u8> {
@@ -162,7 +162,6 @@ fn edit(dir: &Path, change: Option<&str>, args: &[String], assignment: &str) -> 
         }
     };
     ensure!(directory.admin == sk.public(), "wrong authority");
-    directory.revision += 1;
     let members = &mut directory.members;
     if let Some(name) = change {
         if let Some(old) = members.remove(name)
@@ -197,6 +196,32 @@ fn edit(dir: &Path, change: Option<&str>, args: &[String], assignment: &str) -> 
         members.values().all(|m| keys.insert(m.key)),
         "duplicate key"
     );
+    sign(dir, sk, directory)
+}
+
+/// Update public settings together, preserving keys, roles and addresses.
+pub fn assign(dir: &Path, updates: BTreeMap<String, String>) -> Result<()> {
+    let sk = secret(dir)?;
+    let mut directory = Invite::load(dir)?.directory;
+    ensure!(directory.admin == sk.public(), "wrong authority");
+    let mut changed = false;
+    for (name, value) in updates {
+        let member = directory
+            .members
+            .get_mut(&name)
+            .filter(|m| m.role == Role::Machine)
+            .context("unknown machine")?;
+        changed |= member.assignment != value;
+        member.assignment = value;
+    }
+    if changed {
+        sign(dir, sk, directory)?;
+    }
+    Ok(())
+}
+
+fn sign(dir: &Path, sk: SecretKey, mut directory: Directory) -> Result<String> {
+    directory.revision += 1;
     let i = Invite {
         signature: sk.sign(&directory.message()),
         directory,
@@ -363,17 +388,9 @@ impl Server {
         let sk = secret(dir)?;
         let book = Invite::load(dir)?;
         let id = sk.public();
-        let me = book.directory.machine(id)?;
-        let name = book
-            .directory
-            .members
-            .iter()
-            .find(|(_, m)| m.key == id)
-            .unwrap()
-            .0
-            .clone();
+        let (name, me) = book.directory.machine(id)?;
         Ok((
-            name,
+            name.clone(),
             sk,
             me.addr,
             Arc::new(Self {
@@ -419,9 +436,29 @@ impl Server {
         }
         Ok(())
     }
+    // The dialler compares revisions once. Either side can send later edits.
+    pub(crate) fn follow_directory(
+        server: Option<Arc<Self>>,
+        conn: &Connection,
+    ) -> impl Future<Output = Result<()>> {
+        let changes = server.as_ref().map(|s| s.book.subscribe());
+        async move {
+            let (Some(s), Some(mut changes)) = (server, changes) else {
+                return std::future::pending().await;
+            };
+            if conn.side().is_client() {
+                changes.mark_changed();
+            }
+            loop {
+                changes.changed().await?;
+                s.refresh(conn).await?;
+            }
+        }
+    }
+
     /// Compare revisions on an existing link. Only the side that is behind
     /// receives the signed directory.
-    pub(crate) async fn refresh(&self, conn: &Connection) -> Result<()> {
+    async fn refresh(&self, conn: &Connection) -> Result<()> {
         let book = self.book.borrow().clone();
         let (mut tx, mut rx) = conn.open_bi().await?;
         tx.write_all(&[4]).await?;
@@ -453,6 +490,43 @@ impl Server {
         }
     }
 
+    // Authenticate both ends against one directory snapshot. On an edit,
+    // reconnect so the app never keeps using a superseded grant.
+    pub(crate) async fn peer(
+        &self,
+        peer: EndpointId,
+        tx: iroh::endpoint::SendStream,
+        rx: iroh::endpoint::RecvStream,
+        outgoing: Option<(&str, UnixStream)>,
+    ) -> Result<()> {
+        let mut changes = self.book.subscribe();
+        let header = {
+            let book = changes.borrow_and_update();
+            let d = &book.directory;
+            d.machine(self.id)?;
+            let (name, member) = d.machine(peer)?;
+            if let Some((target, _)) = &outgoing {
+                ensure!(target == name, "peer changed");
+            }
+            serde_json::json!({"name": name, "assignment": member.assignment, "revision": d.revision})
+        };
+        let mut app = match outgoing {
+            Some((_, stream)) => stream,
+            None => UnixStream::connect(self.dir.join("peer.sock")).await?,
+        };
+        let mut remote = io::join(rx, tx);
+        tokio::select! {
+            biased;
+            _ = changes.changed() => {}
+            result = async {
+                use tokio::io::AsyncWriteExt;
+                app.write_all(format!("{header}\n").as_bytes()).await?;
+                io::copy_bidirectional(&mut app, &mut remote).await
+            } => { result?; }
+        }
+        Ok(())
+    }
+
     pub(crate) async fn handle(
         &self,
         op: [u8; 1],
@@ -460,6 +534,9 @@ impl Server {
         mut tx: iroh::endpoint::SendStream,
         mut rx: iroh::endpoint::RecvStream,
     ) -> Result<()> {
+        if op == [5] {
+            return self.peer(peer, tx, rx, None).await;
+        }
         if op == [4] {
             let mut theirs = [0; 8];
             rx.read_exact(&mut theirs).await?;

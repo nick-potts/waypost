@@ -193,9 +193,20 @@ func inspect(ctx context.Context, dir string) (string, error) {
 understands. You can send HTTP, gRPC or any bytes you like. Full examples:
 [Go host and client](go/streams/main.go), [Rust client](examples/streams.rs).
 
-On the receiving machine, streams from `machine` members go to
-`operator.sock` and streams from `reader` members go to `read.sock`. Keep
-both sockets private, and only expose read-safe data on `read.sock`.
+Only visits signed by the administrator reach `operator.sock`. Visits from
+machines and readers go to `read.sock`. Keep the socket directory private.
+
+## Open a stream between two machines
+
+Use `node.DialPeer(ctx, "b")` on A. On B, call `node.ListenPeers()` once,
+then `listener.AcceptPeer()` for each connection. Both ends get a Go
+`net.Conn` with the other machine's `Name`, public `Assignment` and the
+local directory `Revision`. Check the assignment before sending data.
+
+The stream uses an existing machine link. Dialing an offline machine
+fails. Readers cannot open these streams. When either end learns of a
+directory edit it closes the stream, so reconnect and check again.
+Nothing sent on the stream goes into the observation cache.
 
 ## Share a live value
 
@@ -269,6 +280,11 @@ members, revision, err = node.Assignments(ctx, revision) // wait for the next ch
 let (members_revision, members) = node.assignments(0).await?;
 let (_, next) = node.assignments(members_revision).await?;
 ```
+
+The administrator can change existing settings together with
+`waypost.Assign(ctx, dir, map[string]string{"b": "10.0.3.0/24"})`.
+Visit a member to distribute the edit. The command line equivalent,
+`post assign DIR`, reads the JSON map from standard input.
 
 A CLI visit can read the same thing with `visit.Assignments()` (Go) or
 `session.assignments()` (Rust). It shows the list from when the visit

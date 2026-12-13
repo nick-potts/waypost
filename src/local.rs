@@ -89,6 +89,11 @@ async fn handle(n: Node, mut stream: UnixStream) -> Result<()> {
     BufReader::new((&mut stream).take(8 << 20))
         .read_until(b'\n', &mut line)
         .await?;
+    if let Some(name) = line.strip_prefix(b"peer ") {
+        return n
+            .dial_peer(std::str::from_utf8(name)?.trim_end_matches('\n'), stream)
+            .await;
+    }
     let mut cancel = [0];
     let result = tokio::select! {
     r=answer(n,&line)=>r,

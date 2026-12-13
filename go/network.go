@@ -3,6 +3,7 @@ package waypost
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os/exec"
 )
@@ -26,6 +27,21 @@ func Key(ctx context.Context, dir string) (string, error) {
 // An optional public assignment is signed by the operator and travels with membership.
 func Admit(ctx context.Context, dir, name, key, addr string, assignment ...string) ([]byte, error) {
 	return post(ctx, append([]string{"admit", dir, name, key, addr, "machine"}, assignment...)...)
+}
+
+// Assign updates the public assignments of existing machines in one signed
+// directory edit. Visit a member to distribute the changes.
+func Assign(ctx context.Context, dir string, updates map[string]string) error {
+	data, err := json.Marshal(updates)
+	if err != nil {
+		return err
+	}
+	cmd := exec.CommandContext(ctx, "post", "assign", dir)
+	cmd.Stdin = bytes.NewReader(data)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("post assign: %w: %s", err, bytes.TrimSpace(out))
+	}
+	return nil
 }
 
 // Remove signs a replacement directory. Visit a survivor to distribute it.

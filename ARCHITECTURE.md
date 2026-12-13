@@ -25,6 +25,13 @@ grant. It orders membership edits only. Keep the signing key and latest
 list together. Rolling both back or using two administrative copies breaks
 that assumption.
 
+A machine can also open a direct stream on an existing owner link.
+Both local endpoints prepend the peer identity from their own signed
+directory to the byte stream. The receiving app listens on `peer.sock`.
+A directory edit closes these streams even if a different member
+changed. This keeps the authorization check at stream setup. Ordinary
+visitor streams can outlive a directory edit.
+
 One task follows each remote owner. It exchanges directories on
 connection and resumes after the last stored sequence. Admitting or
 removing one machine starts or stops only that machine's task, so an
@@ -41,8 +48,7 @@ same owner handler and omit directory exchange and the local application
 listener. Owner connections ping every 5 seconds and drop a silent owner after 15
 seconds. Every machine holds a link to every other, so this interval sets
 the idle traffic. An attached endpoint keeps its own policy for
-unrelated application protocols. Existing streams can outlive revocation. A partition
-delays removal. Machines need a direct path or the optional relay.
+unrelated application protocols. A partition delays removal. Machines need a direct path or the optional relay.
 Public NAT traversal, key rotation and initial key exchange remain untested.
 
 [Go](go/dial.go) owns a temporary Rust child during a visit. The child's

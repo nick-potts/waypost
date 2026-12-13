@@ -46,6 +46,9 @@ async fn main() -> Result<()> {
         "admit" if (6..=7).contains(&args.len()) => {
             println!("{}", direct::amend(dir, &args[2], Some(&args[3..]))?)
         }
+        "assign" if args.len() == 2 => {
+            direct::assign(dir, serde_json::from_reader(std::io::stdin().lock())?)?
+        }
         "remove" if args.len() == 3 => println!("{}", direct::amend(dir, &args[2], None)?),
         "invite" => println!("{}", direct::invite(dir, &args[2..])?),
         "join" if args.len() == 5 => {
