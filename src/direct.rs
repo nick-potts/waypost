@@ -3,7 +3,7 @@ use crate::ALPN;
 use anyhow::{Context, Result, ensure};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, Signature,
-    endpoint::{Connection, presets},
+    endpoint::{Connection, RecvStream, SendStream, presets},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -22,6 +22,8 @@ use tokio::{
     sync::{Mutex, watch},
     time::timeout,
 };
+
+const MAX_DIRECTORY: usize = 1 << 20;
 
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -258,7 +260,7 @@ async fn exchange(conn: &Connection, admin: EndpointId, offer: Option<&Invite>) 
         tx.write_all(&serde_json::to_vec(book)?).await?;
     }
     tx.finish()?;
-    let reply = timeout(Duration::from_secs(5), rx.read_to_end(1024 * 1024)).await??;
+    let reply = timeout(Duration::from_secs(5), rx.read_to_end(MAX_DIRECTORY)).await??;
     ensure!(
         !reply.is_empty(),
         "entry returned no directory. Check membership and connectivity"
@@ -422,7 +424,7 @@ impl Server {
         }
         Ok(())
     }
-    pub(crate) async fn refresh(&self, conn: &Connection) -> Result<()> {
+    pub(crate) async fn offer(&self, conn: &Connection) -> Result<()> {
         let book = self.book.borrow().clone();
         self.learn(exchange(conn, book.directory.admin, Some(&book)).await?)
     }
@@ -436,30 +438,74 @@ impl Server {
         loop {
             refresh(self.members());
             tokio::select! {_=ep.closed()=>break,r=changes.changed()=>if r.is_err(){break}}
-            // A reader-only change doesn't restart the owner subscriptions.
-            for (_, (id, addr)) in self.members() {
-                if id == self.id {
-                    continue;
+        }
+    }
+
+    // Subscribe before exchanging owner cursors. The dialer checks once
+    // afterwards to catch edits made during the initial invitation.
+    pub(crate) fn follow<'a>(&'a self, conn: &'a Connection) -> impl Future<Output = ()> + 'a {
+        let mut changes = self.book.subscribe();
+        async move {
+            if conn.side().is_client() {
+                changes.mark_changed();
+            }
+            while changes.changed().await.is_ok() {
+                let Ok((mut tx, rx)) = conn.open_bi().await else {
+                    break;
+                };
+                if tx.write_all(&[4]).await.is_err() {
+                    break;
                 }
-                let (server, ep) = (self.clone(), ep.clone());
-                tokio::spawn(async move {
-                    if let Ok(conn) = ep.connect(target(id, addr, server.relay()), ALPN).await {
-                        let _ = server.refresh(&conn).await;
-                    }
-                });
+                let _ = self.compare(conn.remote_id(), tx, rx).await;
             }
         }
+    }
+
+    async fn compare(
+        &self,
+        peer: EndpointId,
+        mut tx: SendStream,
+        mut rx: RecvStream,
+    ) -> Result<()> {
+        let revision = {
+            let book = self.book.borrow();
+            book.directory.machine(self.id)?;
+            book.directory.machine(peer)?;
+            book.directory.revision
+        };
+        tx.write_all(&revision.to_be_bytes()).await?;
+        let mut theirs = [0; 8];
+        timeout(Duration::from_secs(5), rx.read_exact(&mut theirs)).await??;
+        let theirs = u64::from_be_bytes(theirs);
+        if revision > theirs {
+            let bytes = {
+                let book = self.book.borrow();
+                book.directory.machine(self.id)?;
+                book.directory.machine(peer)?;
+                serde_json::to_vec(&*book)?
+            };
+            tx.write_all(&bytes).await?;
+        }
+        tx.finish()?;
+        if revision < theirs {
+            let bytes = timeout(Duration::from_secs(5), rx.read_to_end(MAX_DIRECTORY)).await??;
+            self.learn(Invite::parse(&bytes)?)?;
+        }
+        Ok(())
     }
 
     pub(crate) async fn handle(
         &self,
         op: [u8; 1],
         peer: EndpointId,
-        mut tx: iroh::endpoint::SendStream,
-        mut rx: iroh::endpoint::RecvStream,
+        mut tx: SendStream,
+        mut rx: RecvStream,
     ) -> Result<()> {
+        if op == [4] {
+            return self.compare(peer, tx, rx).await;
+        }
         if op == [0] {
-            let bytes = rx.read_to_end(1024 * 1024).await?;
+            let bytes = rx.read_to_end(MAX_DIRECTORY).await?;
             if !bytes.is_empty() {
                 self.learn(Invite::parse(&bytes)?)?;
             }

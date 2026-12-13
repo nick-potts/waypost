@@ -405,14 +405,17 @@ async fn sync(
         .context("not admitted")?
         .0
         .clone();
+    let server = current(weak)?.server.clone();
+    let directory = server.as_ref().map(|s| s.follow(&link));
     let after = cursor(&current(weak)?.db.lock().unwrap(), id)?;
     tx.write_all(&after.to_be_bytes()).await?;
     let mut buf = [0; 8];
     rx.read_exact(&mut buf).await?;
     let result = tokio::select! {
         _ = roster.wait_for(|m| m.get(&name).is_none_or(|e| e.0 != id)) => Ok(()),
-        r=send(weak,tx,u64::from_be_bytes(buf))=>r,
-        r=receive(weak,rx,&name,id,&link,after)=>r,
+        _ = async { directory.unwrap().await }, if directory.is_some() => Ok(()),
+        r = send(weak, tx, u64::from_be_bytes(buf)) => r,
+        r = receive(weak, rx, &name, id, &link, after) => r,
     };
     if let Some(n) = weak.upgrade() {
         n.live.send_if_modified(|p| {
@@ -471,12 +474,20 @@ async fn follow_owner(weak: &Weak<Inner>, id: EndpointId, conn: Connection) -> R
     {
         return Ok(());
     }
-    if let Some(server) = current(weak)?.server.clone() {
-        server.refresh(&conn).await?;
+    let server = current(weak)?.server.clone();
+    if let Some(server) = &server {
+        server.offer(&conn).await?;
     }
     let (mut tx, rx) = conn.open_bi().await?;
     tx.write_all(&[3]).await?;
-    sync(weak, id, conn, tx, rx).await
+    let handler = Handler(weak.clone());
+    let owner = sync(weak, id, conn.clone(), tx, rx);
+    tokio::pin!(owner);
+    // Let sync clear the live peer even if the accept loop sees the close first.
+    tokio::select! {
+        r = &mut owner => r,
+        _ = handler.accept(conn), if server.is_some() => owner.await,
+    }
 }
 async fn receive(
     weak: &Weak<Inner>,
