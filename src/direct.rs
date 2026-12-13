@@ -254,7 +254,9 @@ pub(crate) fn target(id: EndpointId, addr: SocketAddr, relay: Option<RelayUrl>) 
     }
 }
 
-pub(crate) async fn endpoint(
+/// Bind a Waypost endpoint for a host that will own the router. Pass it to
+/// [`crate::Node::attach`] and await router shutdown before exiting.
+pub async fn endpoint(
     sk: SecretKey,
     bind: SocketAddr,
     relay: Option<RelayUrl>,

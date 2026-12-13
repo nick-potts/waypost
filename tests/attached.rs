@@ -1,7 +1,7 @@
 use anyhow::Result;
 use iroh::{
-    Endpoint, EndpointAddr, SecretKey,
-    endpoint::{Connection, presets},
+    EndpointAddr, SecretKey,
+    endpoint::Connection,
     protocol::{AcceptError, ProtocolHandler, Router},
 };
 use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
@@ -27,10 +27,7 @@ async fn one_endpoint_can_serve_an_application_beside_owner_updates() -> Result<
         let dir = std::env::temp_dir().join(format!("shared-{}", SecretKey::generate().public()));
         let mut peers = Vec::new();
         for name in ["a", "b"] {
-            let ep = Endpoint::builder(presets::Minimal)
-                .clear_ip_transports()
-                .bind_addr("127.0.0.1:0")?
-                .bind()
+            let ep = waypost::direct::endpoint(SecretKey::generate(), "127.0.0.1:0".parse()?, None)
                 .await?;
             let addr: SocketAddr = ep.bound_sockets()[0];
             let node = Node::attach(&dir.join(name), name, ep.clone())?;

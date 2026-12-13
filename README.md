@@ -307,7 +307,9 @@ node.set("inventory", "self", "[]")?;
 router.shutdown().await?;
 ```
 
-Call `set_peers` whenever membership changes. See the
+Call `set_peers` whenever membership changes. For a dedicated socket with
+Waypost’s keepalives, use `waypost::direct::endpoint(key, address, None).await?`
+to create the endpoint above. See the
 [working test](tests/attached.rs).
 
 ## When things go wrong
