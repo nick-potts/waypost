@@ -214,7 +214,7 @@ fn edit(dir: &Path, change: Option<&str>, args: &[String], assignment: &str) -> 
 pub(crate) fn transport() -> Result<iroh::endpoint::QuicTransportConfig> {
     Ok(iroh::endpoint::QuicTransportConfig::builder()
         .max_idle_timeout(Some(Duration::from_secs(5).try_into()?))
-        .keep_alive_interval(Duration::from_secs(2))
+        .keep_alive_interval(Duration::from_secs(4))
         .build())
 }
 

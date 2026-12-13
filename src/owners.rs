@@ -21,7 +21,7 @@ use tokio::sync::{oneshot, watch};
 
 type Peers = BTreeMap<String, (EndpointId, SocketAddr)>;
 const MAX: usize = 4 << 20;
-const MAX_BACKOFF: Duration = Duration::from_secs(30);
+const MAX_BACKOFF: Duration = Duration::from_secs(5);
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Change {
     pub owner: String,
