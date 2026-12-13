@@ -47,11 +47,10 @@ impl Store {
         )
     }
     pub(super) fn cursor(&self, id: EndpointId) -> Result<u64> {
-        Ok(self.db.query_row(
-            "SELECT coalesce(max(seq),0) FROM entries WHERE owner=?",
-            [id.to_string()],
-            |r| Ok(r.get::<_, i64>(0)? as u64),
-        )?)
+        let mut query = self
+            .db
+            .prepare_cached("SELECT coalesce(max(seq),0) FROM entries WHERE owner=?")?;
+        Ok(query.query_row([id.to_string()], |r| Ok(r.get::<_, i64>(0)? as u64))?)
     }
 }
 
@@ -203,6 +202,23 @@ impl Node {
             .get(owner)
             .context("not a member")?
             .0)
+    }
+    /// Rebuild one topic after an owner's store advances. Start at zero
+    /// and reset the cursor if the owner's key changes. Deleted rows count
+    /// toward the version but never appear in the returned values.
+    pub fn view(&self, owner: &str, topic: &str, after: u64) -> Result<Option<super::View>> {
+        let id = self.key_of(owner)?;
+        let store = self.0.store.lock().unwrap();
+        let version = store.cursor(id)?;
+        if version <= after {
+            return Ok(None);
+        }
+        let entries = owned(&store.db, id, owner, topic)?
+            .into_iter()
+            .filter(|(_, c)| !c.deleted)
+            .map(|(key, c)| (key, c.value))
+            .collect();
+        Ok(Some(super::View { version, entries }))
     }
     /// The current value of one entry, if it exists.
     pub fn get(&self, owner: &str, topic: &str, key: &str) -> Result<Option<Change>> {

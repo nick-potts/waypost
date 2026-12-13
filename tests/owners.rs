@@ -29,6 +29,7 @@ async fn owners() -> Result<()> {
         a.set_peers(BTreeMap::new())?;
         assert!(a.rtts().is_empty());
         assert!(a.get("b", "load", "cpu").is_err());
+        assert!(a.view("b", "load", 0).is_err());
         let memory = b.set("load", "memory", "100")?;
         b.set("load", "cpu", "3")?;
         let disk = b.set("disk", "root", "200")?;
@@ -40,6 +41,21 @@ async fn owners() -> Result<()> {
         assert_eq!(a.next("b", "load", cpu.version - 1).await?, cpu);
         assert_eq!(a.get("b", "load", "memory")?, Some(memory));
         assert_eq!(a.get("b", "disk", "root")?, Some(disk.clone()));
+        let view = a.view("b", "disk", 0)?.unwrap();
+        assert_eq!(
+            view.entries,
+            BTreeMap::from([("root".into(), "200".into())])
+        );
+        b.delete("disk", "root")?;
+        assert!(a.next("b", "disk", view.version).await?.deleted);
+        assert!(
+            a.view("b", "disk", view.version)?
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+        let disk = b.set("disk", "root", "200")?;
+        a.next("b", "disk", disk.version - 1).await?;
         let snapshot = a.changes("disk", 0, None).await?;
         assert_eq!(snapshot.changes, [disk]);
         assert_eq!(snapshot.members, ["a", "b"]);
@@ -94,6 +110,10 @@ async fn replace_sends_only_what_changed() -> Result<()> {
             seen.cursor = more.cursor;
         }
 
+        let before = b.view("a", "containers", 0)?.unwrap();
+        assert_eq!(before.entries.len(), 3);
+        assert!(b.view("a", "containers", before.version)?.is_none());
+
         // A failed inspection keeps the cache. An absent database is withdrawn.
         let inspected = BTreeMap::from([
             ("web".into(), Some("down".into())),
@@ -120,6 +140,8 @@ async fn replace_sends_only_what_changed() -> Result<()> {
             s
         });
         assert_eq!(b.get("a", "containers", "db")?, None);
+        let fresh = b.view("a", "containers", before.version)?.unwrap();
+        assert_eq!(fresh.entries, entries(&[("cache", "up"), ("web", "down")]));
         assert!(
             a.replace("containers", &entries(&[("web", "down"), ("cache", "up")]))?
                 .is_empty()

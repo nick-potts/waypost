@@ -52,6 +52,13 @@ pub struct Changes {
     pub changes: Vec<Change>,
 }
 
+/// Latest locally received values for a single owner and topic. Updates
+/// arrive independently, so this may include part of a remote publication.
+pub struct View {
+    pub version: u64,
+    pub entries: BTreeMap<String, String>,
+}
+
 struct Inner {
     name: String,
     server: Option<Arc<Server>>,
