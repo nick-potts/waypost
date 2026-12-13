@@ -36,6 +36,7 @@ async fn owners() -> Result<()> {
         let memory = b.publish("memory", "100")?;
         b.publish("cpu", "3")?;
         let disk = b.publish("disk", "200")?;
+        assert_eq!(b.publish("memory", "100")?, memory);
         let cpu = b.publish("cpu", "4")?;
         a.set_peers(bs)?;
         // Seeing the last write means we saw every intervening topic,

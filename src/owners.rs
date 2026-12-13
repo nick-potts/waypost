@@ -239,6 +239,12 @@ impl Node {
     pub fn publish(&self, name: &str, value: &str) -> Result<Change> {
         let db = self.0.db.lock().unwrap();
         let key = self.0.ep.id();
+        // Republishing the same value sends nothing to the other machines.
+        if let Some(c) = read(&db, key, self.name(), Some(name), 0)?
+            && c.value == value
+        {
+            return Ok(c);
+        }
         let c = Change {
             owner: self.name().into(),
             name: name.into(),
