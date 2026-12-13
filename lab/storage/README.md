@@ -15,7 +15,7 @@ lab/storage/run.sh > /tmp/waypost-storage.jsonl
 python3 lab/storage/table.py < /tmp/waypost-storage.jsonl
 ```
 
-The runner builds [the original sources](../../src/owners.rs) at
+The runner builds [the original sources](https://github.com/nick-potts/waypost/blob/8875054ab870622037ea9bf47a463dfe95237e06/src/owners.rs) at
 `8875054` and applies each patch separately. It tries all six orders.
 These are medians over [six trials per arm](samples.jsonl) on a shared
 Linux VM. Each trial starts new processes with empty storage.

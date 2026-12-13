@@ -32,6 +32,20 @@ A directory edit closes these streams even if a different member
 changed. This keeps the authorization check at stream setup. Ordinary
 visitor streams can outlive a directory edit.
 
+## Owner replication
+
+[Membership](src/owners/mod.rs) passes new and changed peers to
+[replication](src/owners/replication/mod.rs). The
+[connection handler](src/owners/connections.rs) routes incoming owner
+subscriptions there too. The [full mesh](src/owners/replication/mesh.rs)
+decides when to dial, retry, and exchange changes. An application stream
+reuses a link once the owner signals that it has caught up.
+
+The [store](src/owners/store.rs) tracks two orders. Each authenticated
+owner sends entries in increasing version order, so the highest stored
+version for that owner is a safe resume point. A separate local arrival
+counter lets a watcher follow changes across owners with one cursor.
+
 One task follows each remote owner. It exchanges directories on
 connection and resumes after the last stored sequence. Admitting or
 removing one machine starts or stops only that machine's task, so an
