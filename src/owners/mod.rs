@@ -72,9 +72,10 @@ impl Node {
         addr: SocketAddr,
         server: Option<Arc<Server>>,
     ) -> Result<Self> {
+        let store = Store::open(dir)?;
         let relay = server.as_ref().and_then(|s| s.relay());
         let ep = direct::endpoint(key, addr, relay).await?;
-        let node = Self::new(dir, name, ep.clone(), server)?;
+        let node = Self::new(store, name, ep.clone(), server)?;
         let router = Router::builder(ep).accept(ALPN, node.protocol()).spawn();
         let mut stop = node.0.members.subscribe();
         tokio::spawn(async move {
@@ -87,15 +88,15 @@ impl Node {
     /// Use the application's endpoint. Register `node.protocol()` on
     /// `waypost::ALPN` and let the application shut down its own router.
     pub fn attach(dir: &Path, name: &str, ep: Endpoint) -> Result<Self> {
-        Self::new(dir, name, ep, None)
+        Self::new(Store::open(dir)?, name, ep, None)
     }
 
-    fn new(dir: &Path, name: &str, ep: Endpoint, server: Option<Arc<Server>>) -> Result<Self> {
+    fn new(store: Store, name: &str, ep: Endpoint, server: Option<Arc<Server>>) -> Result<Self> {
         let node = Self(Arc::new(Inner {
             name: name.into(),
             server: server.clone(),
             ep: ep.clone(),
-            store: Mutex::new(Store::open(dir)?),
+            store: Mutex::new(store),
             members: watch::channel(Peers::new()).0,
             live: watch::channel(BTreeMap::new()).0,
             updates: watch::channel(()).0,

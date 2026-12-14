@@ -8,6 +8,30 @@ fn addr() -> std::net::SocketAddr {
 }
 
 #[tokio::test]
+async fn one_writer_per_owner_directory() -> Result<()> {
+    let key = SecretKey::generate();
+    let dir = std::env::temp_dir().join(format!("writer-{}", key.public()));
+    let first = Node::bind(&dir, "a", key.clone(), addr()).await?;
+    let owner = first.clone();
+    drop(first);
+    let error = Node::bind(&dir, "a", key.clone(), addr())
+        .await
+        .err()
+        .expect("two writers");
+    assert!(matches!(
+        error.downcast_ref::<std::fs::TryLockError>(),
+        Some(std::fs::TryLockError::WouldBlock)
+    ));
+    let saved = owner.set("load", "cpu", "1")?;
+    drop(owner);
+    let reopened = Node::bind(&dir, "a", key, addr()).await?;
+    assert_eq!(reopened.get("a", "load", "cpu")?, Some(saved));
+    drop(reopened);
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn owners() -> Result<()> {
     tokio::time::timeout(Duration::from_secs(15), async {
         let dir = std::env::temp_dir().join(format!("owners-{}", SecretKey::generate().public()));

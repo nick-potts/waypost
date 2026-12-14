@@ -4,11 +4,14 @@ use iroh::EndpointId;
 use rusqlite::{Connection as Db, OptionalExtension, Row};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs::File,
+    os::unix::fs::OpenOptionsExt,
     path::Path,
 };
 
 pub(super) struct Store {
     db: Db,
+    _lock: File,
     // Local arrival order across all owners, so a watcher needs one cursor.
     arrived: u64,
 }
@@ -16,6 +19,14 @@ pub(super) struct Store {
 impl Store {
     pub(super) fn open(dir: &Path) -> Result<Self> {
         std::fs::create_dir_all(dir)?;
+        let lock = File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(dir.join("owners.lock"))?;
+        lock.try_lock()
+            .with_context(|| format!("cannot lock owner directory {}", dir.display()))?;
         let db = Db::open(dir.join("owners.db"))?;
         db.execute_batch(
             "PRAGMA journal_mode=WAL;
@@ -28,7 +39,11 @@ impl Store {
         let arrived = db.query_row("SELECT coalesce(max(arrived),0) FROM entries", [], |r| {
             r.get::<_, i64>(0)
         })? as u64;
-        Ok(Self { db, arrived })
+        Ok(Self {
+            db,
+            _lock: lock,
+            arrived,
+        })
     }
 
     // The transport sends one owner's entries in version order, so the
