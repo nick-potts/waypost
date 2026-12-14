@@ -1,3 +1,7 @@
+[workspace]
+members = ["readers"]
+default-members = [".", "readers"]
+
 [package]
 name = "waypost"
 version = "0.1.0"
