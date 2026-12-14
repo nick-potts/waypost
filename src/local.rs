@@ -1,8 +1,15 @@
-use crate::Node;
+use crate::{
+    Changes, Node,
+    owners::{Batch, Resume},
+};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::Path, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
@@ -19,6 +26,8 @@ const MAX_CONNECTIONS: usize = 64;
 pub enum Access {
     /// All local operations, including writes and peer streams.
     Operator,
+    /// A snapshot and changes for this topic only.
+    Topic(String),
     /// Round-trip times only.
     Links,
 }
@@ -36,6 +45,7 @@ enum Request {
         #[serde(default)]
         cursor: u64,
         members: Option<Vec<String>>,
+        generation: Option<u64>,
     },
     Directory {
         previous: Option<Vec<String>>,
@@ -73,6 +83,24 @@ async fn answer(n: Node, access: &Access, line: Vec<u8>) -> Result<Value> {
     drop(line);
     match (access, &request) {
         (Access::Operator, _) | (Access::Links, Rtts) => {}
+        (
+            Access::Topic(allowed),
+            Changes {
+                topic,
+                cursor,
+                generation,
+                members,
+            },
+        ) if topic == allowed => {
+            ensure!(
+                members.is_none() && (generation.is_some() || *cursor == 0),
+                "expected a topic subscription cursor and generation without a member list"
+            );
+            return Ok(serde_json::to_value(
+                n.scan(topic, *cursor, Resume::Generation(*generation))
+                    .await?,
+            )?);
+        }
         _ => anyhow::bail!("operation denied"),
     }
     Ok(match request {
@@ -80,6 +108,7 @@ async fn answer(n: Node, access: &Access, line: Vec<u8>) -> Result<Value> {
             topic,
             cursor,
             members,
+            ..
         } => json!(n.changes(&topic, cursor, members.as_deref()).await?),
         Rtts => json!(
             n.rtts()
@@ -187,4 +216,131 @@ pub async fn rtts(socket: impl AsRef<Path>) -> Result<BTreeMap<String, Duration>
         .into_iter()
         .map(|(name, ns)| (name, Duration::from_nanos(ns)))
         .collect())
+}
+
+#[derive(Debug)]
+pub enum Update {
+    /// Replace the previous view with this batch.
+    Snapshot(Changes),
+    /// Apply edits and deletions by owner and key.
+    Delta(Changes),
+}
+
+/// One topic on a matching [Access::Topic] socket. A complete snapshot must fit in 64 MiB.
+pub struct Subscription {
+    socket: PathBuf,
+    topic: String,
+    generation: Option<u64>,
+    cursor: u64,
+}
+
+impl Subscription {
+    pub fn new(socket: impl Into<PathBuf>, topic: impl Into<String>) -> Self {
+        Self {
+            socket: socket.into(),
+            topic: topic.into(),
+            generation: None,
+            cursor: 0,
+        }
+    }
+
+    /// Safe to call again after cancellation or an error. Back off between failed attempts.
+    pub async fn next(&mut self) -> Result<Update> {
+        let request = json!({
+            "op": "changes", "topic": self.topic,
+            "cursor": self.cursor, "generation": self.generation
+        });
+        let batch: Batch = call(&self.socket, request).await?;
+        self.generation = Some(batch.generation);
+        self.cursor = batch.entries.cursor;
+        Ok(if batch.snapshot {
+            Update::Snapshot(batch.entries)
+        } else {
+            Update::Delta(batch.entries)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iroh::SecretKey;
+
+    #[tokio::test]
+    async fn pending_watch_wakes_on_replacement_or_eof() -> Result<()> {
+        let key = SecretKey::generate();
+        let dir = std::env::temp_dir().join(format!("watch-{}", key.public()));
+        let addr = "127.0.0.1:0".parse()?;
+        let node = Node::bind(&dir, "a", key, addr).await?;
+        let peer = "127.0.0.1:1".parse()?;
+        let replace = || {
+            node.set_peers(BTreeMap::from([(
+                "b".into(),
+                (SecretKey::generate().public(), peer),
+            )]))
+        };
+        replace()?;
+        let access = Access::Topic("dns".into());
+        let initial = answer(
+            node.clone(),
+            &access,
+            br#"{"op":"changes","topic":"dns"}"#.to_vec(),
+        )
+        .await?;
+        let mut request = json!({
+            "op": "changes", "topic": "dns",
+            "generation": initial["generation"], "cursor": u64::MAX
+        });
+        let reset = timeout(
+            Duration::from_secs(2),
+            answer(node.clone(), &access, serde_json::to_vec(&request)?),
+        )
+        .await??;
+        assert_eq!(reset, initial);
+        request["cursor"] = initial["cursor"].clone();
+        for disconnect in [true, false] {
+            let (mut client, server) = UnixStream::pair()?;
+            client.write_all(format!("{request}\n").as_bytes()).await?;
+            server.readable().await?;
+            let watch = handle(node.clone(), &access, server);
+            tokio::pin!(watch);
+            tokio::select! {
+                biased;
+                _ = &mut watch => panic!("watch did not wait"),
+                _ = std::future::ready(()) => {}
+            }
+            if disconnect {
+                drop(client);
+                timeout(Duration::from_secs(2), watch).await??;
+            } else {
+                replace()?;
+                timeout(Duration::from_secs(2), watch).await??;
+                let reply: Value = serde_json::from_slice(&frame(BufReader::new(client)).await?)?;
+                assert_eq!(reply["result"]["snapshot"], true);
+                assert_ne!(reply["result"]["generation"], initial["generation"]);
+            }
+        }
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stalled_reader_releases_the_connection() -> Result<()> {
+        let key = SecretKey::generate();
+        let dir = std::env::temp_dir().join(format!("slow-{}", key.public()));
+        let node = Node::bind(&dir, "a", key, "127.0.0.1:0".parse()?).await?;
+        node.set("dns", "large", &"x".repeat(2 << 20))?;
+        let (mut client, server) = UnixStream::pair()?;
+        client
+            .write_all(b"{\"op\":\"changes\",\"topic\":\"dns\"}\n")
+            .await?;
+        let result = timeout(
+            IO_TIMEOUT * 2,
+            handle(node, &Access::Topic("dns".into()), server),
+        )
+        .await?;
+        assert!(result.unwrap_err().is::<tokio::time::error::Elapsed>());
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 }

@@ -13,8 +13,12 @@ iroh = { version = "=1.2.0", default-features = false, features = ["tls-ring"] }
 tokio = { version = "1", features = ["macros","rt-multi-thread","sync","io-util","io-std","net","time"] }
 rusqlite = {version="0.40.2",features=["bundled"]}
 anyhow = "1"
+rand = "0.10"
 serde = {version="1",features=["derive"]}
 serde_json = "1"
+
+[dev-dependencies]
+stateright = "0.31"
 
 [profile.dev]
 debug = 0

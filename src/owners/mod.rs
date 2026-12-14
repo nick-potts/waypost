@@ -34,8 +34,8 @@ pub struct Change {
     pub deleted: bool,
 }
 
-/// Entries newer than a cursor. Pass `cursor` and `members` back to wait
-/// for the next batch. Drop entries whose owner left `members`.
+/// Entries from one scan. When using [Node::changes], pass `cursor` and `members`
+/// back to wait for the next batch and drop entries whose owner left `members`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Changes {
     pub cursor: u64,
@@ -43,12 +43,30 @@ pub struct Changes {
     pub changes: Vec<Change>,
 }
 
+pub(crate) enum Resume<'a> {
+    Members(Option<&'a [String]>),
+    Generation(Option<u64>),
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Batch {
+    pub generation: u64,
+    pub snapshot: bool,
+    #[serde(flatten)]
+    pub entries: Changes,
+}
+
+struct Roster {
+    peers: Peers,
+    generation: u64,
+}
+
 struct Inner {
     name: String,
     server: Option<Arc<Server>>,
     ep: Endpoint,
     store: Mutex<Store>,
-    members: watch::Sender<Peers>,
+    members: watch::Sender<Roster>,
     live: watch::Sender<BTreeMap<String, Connection>>,
     updates: watch::Sender<()>,
     local: watch::Sender<()>,
@@ -97,7 +115,11 @@ impl Node {
             server: server.clone(),
             ep: ep.clone(),
             store: Mutex::new(store),
-            members: watch::channel(Peers::new()).0,
+            members: watch::channel(Roster {
+                peers: Peers::new(),
+                generation: rand::random(),
+            })
+            .0,
             live: watch::channel(BTreeMap::new()).0,
             updates: watch::channel(()).0,
             local: watch::channel(()).0,
@@ -130,15 +152,18 @@ impl Node {
         );
         let mut added = Peers::new();
         let changed = self.0.members.send_if_modified(|current| {
-            if *current == peers {
+            if current.peers == peers {
                 return false;
             }
             added = peers
                 .iter()
-                .filter(|(name, entry)| current.get(*name) != Some(entry))
+                .filter(|(name, entry)| current.peers.get(*name) != Some(entry))
                 .map(|(name, entry)| (name.clone(), *entry))
                 .collect();
-            *current = peers.clone();
+            *current = Roster {
+                peers: peers.clone(),
+                generation: rand::random(),
+            };
             true
         });
         if !changed {
@@ -166,7 +191,7 @@ impl Node {
     pub async fn directory(&self, previous: Option<Vec<String>>) -> Vec<String> {
         let mut rx = self.0.members.subscribe();
         loop {
-            let names = rx.borrow_and_update().keys().cloned().collect();
+            let names = rx.borrow_and_update().peers.keys().cloned().collect();
             if previous.as_ref() != Some(&names) {
                 return names;
             }

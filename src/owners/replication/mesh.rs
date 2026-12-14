@@ -66,7 +66,7 @@ fn follow_peer(node: &Node, name: String, id: EndpointId, addr: SocketAddr) {
             }
         };
         tokio::select! {
-            _ = roster.wait_for(|m| m.get(&name) != Some(&entry)) => {}
+            _ = roster.wait_for(|m| m.peers.get(&name) != Some(&entry)) => {}
             _ = follow => {}
         }
     });
@@ -82,6 +82,7 @@ pub(in crate::owners) async fn sync(
     let mut roster = current(weak)?.members.subscribe();
     let name = roster
         .borrow()
+        .peers
         .iter()
         .find(|(_, (key, _))| *key == id)
         .context("not admitted")?
@@ -95,7 +96,7 @@ pub(in crate::owners) async fn sync(
     let mut buf = [0; 8];
     rx.read_exact(&mut buf).await?;
     let result = tokio::select! {
-        _ = roster.wait_for(|m| m.get(&name).is_none_or(|e| e.0 != id)) => {
+        _ = roster.wait_for(|m| m.peers.get(&name).is_none_or(|e| e.0 != id)) => {
             link.close(0u8.into(), b"removed");
             Ok(())
         }
@@ -164,7 +165,7 @@ async fn receive(
         if size == 0 {
             let n = current(weak)?;
             let roster = n.members.borrow();
-            ensure!(roster.get(name).is_some_and(|m| m.0 == id), "removed");
+            ensure!(roster.peers.get(name).is_some_and(|m| m.0 == id), "removed");
             n.live.send_if_modified(|p| {
                 p.insert(name.into(), link.clone())
                     .is_none_or(|old| old.stable_id() != link.stable_id())

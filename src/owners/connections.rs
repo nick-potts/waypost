@@ -21,7 +21,13 @@ impl ProtocolHandler for Handler {
         let peer = conn.remote_id();
         // Only a standalone member accepts invitations and visits.
         if !self.0.upgrade().is_some_and(|inner| {
-            inner.server.is_some() || inner.members.borrow().values().any(|(id, _)| *id == peer)
+            inner.server.is_some()
+                || inner
+                    .members
+                    .borrow()
+                    .peers
+                    .values()
+                    .any(|(id, _)| *id == peer)
         }) {
             conn.close(0u8.into(), b"not a member");
             return Ok(());

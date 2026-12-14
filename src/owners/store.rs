@@ -1,4 +1,4 @@
-use super::{Change, Changes, Inner, MAX, Node};
+use super::{Batch, Change, Changes, Inner, MAX, Node, Resume};
 use anyhow::{Context, Result, ensure};
 use iroh::EndpointId;
 use rusqlite::{Connection as Db, OptionalExtension, Row};
@@ -71,6 +71,7 @@ impl Inner {
         ensure!(
             self.members
                 .borrow()
+                .peers
                 .get(&change.owner)
                 .is_some_and(|m| m.0 == id),
             "removed"
@@ -170,6 +171,7 @@ impl Node {
             .0
             .members
             .borrow()
+            .peers
             .get(owner)
             .context("not a member")?
             .0)
@@ -194,14 +196,21 @@ impl Node {
         cursor: u64,
         previous: Option<&[String]>,
     ) -> Result<Changes> {
+        Ok(self
+            .scan(topic, cursor, Resume::Members(previous))
+            .await?
+            .entries)
+    }
+
+    pub(crate) async fn scan(&self, topic: &str, after: u64, resume: Resume<'_>) -> Result<Batch> {
         let mut updates = self.0.updates.subscribe();
         loop {
             updates.borrow_and_update();
             {
-                let mut owners: BTreeMap<String, String> = self
-                    .0
-                    .members
-                    .borrow()
+                let roster = self.0.members.borrow();
+                let generation = roster.generation;
+                let mut owners: BTreeMap<String, String> = roster
+                    .peers
                     .iter()
                     .map(|(name, (id, _))| (id.to_string(), name.clone()))
                     .collect();
@@ -211,26 +220,39 @@ impl Node {
                     names.sort();
                     names
                 };
-                // A newly admitted owner may have older entries cached here.
-                let fresh: BTreeSet<&str> = owners
-                    .values()
-                    .filter(|n| previous.is_some_and(|p| !p.contains(n)))
-                    .map(String::as_str)
-                    .collect();
                 let store = self.0.store.lock().unwrap();
+                drop(roster);
+                let (cursor, previous) = match resume {
+                    Resume::Members(previous) => (after, previous),
+                    Resume::Generation(Some(previous_generation))
+                        if previous_generation == generation && after <= store.arrived =>
+                    {
+                        (after, Some(members.as_slice()))
+                    }
+                    Resume::Generation(_) => (0, None),
+                };
+                let newly_admitted: BTreeSet<&str> = match previous {
+                    Some(old) if old != members => owners
+                        .values()
+                        .filter(|n| !old.contains(n))
+                        .map(String::as_str)
+                        .collect(),
+                    _ => BTreeSet::new(),
+                };
                 let mut q = store.db.prepare_cached(
                     "SELECT owner,topic,key,seq,value,arrived FROM entries
                      WHERE topic=?1 AND (arrived>?2 OR ?3)
                      ORDER BY arrived",
                 )?;
                 let mut changes = Vec::new();
-                let mut rows = q.query((topic, i64::try_from(cursor)?, !fresh.is_empty()))?;
+                let mut rows =
+                    q.query((topic, i64::try_from(cursor)?, !newly_admitted.is_empty()))?;
                 while let Some(r) = rows.next()? {
                     let Some(name) = owners.get(&r.get::<_, String>(0)?) else {
                         continue;
                     };
                     let arrived = r.get::<_, i64>(5)? as u64;
-                    if arrived <= cursor && !fresh.contains(name.as_str()) {
+                    if arrived <= cursor && !newly_admitted.contains(name.as_str()) {
                         continue;
                     }
                     let c = Change {
@@ -249,10 +271,14 @@ impl Node {
                 }
                 let next = store.arrived.max(cursor);
                 if !changes.is_empty() || previous.is_none_or(|p| p != members) {
-                    return Ok(Changes {
-                        cursor: next,
-                        members,
-                        changes,
+                    return Ok(Batch {
+                        generation,
+                        snapshot: previous.is_none(),
+                        entries: Changes {
+                            cursor: next,
+                            members,
+                            changes,
+                        },
                     });
                 }
             }
