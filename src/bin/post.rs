@@ -1,7 +1,7 @@
-#[path = "../local.rs"]
-mod local;
 use anyhow::{Context, Result};
+use serde_json::json;
 use std::{
+    fs,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -10,7 +10,11 @@ use tokio::{
     net::{UnixListener, UnixStream},
     sync::oneshot,
 };
-use waypost::direct::{self, Session};
+use waypost::{
+    Node,
+    direct::{self, Session},
+    local::{self, Access},
+};
 async fn open(s: Arc<Session>, stream: UnixStream) -> Result<()> {
     let mut local = BufReader::new(stream);
     let mut line = String::new();
@@ -61,7 +65,7 @@ async fn main() -> Result<()> {
         "join" if args.len() == 5 => {
             direct::join(dir, args[2].parse()?, args[3].parse()?, args[4].parse()?).await?
         }
-        "serve" => local::serve(dir, args.get(2).is_some_and(|s| s == "--attached")).await?,
+        "serve" => serve(dir, args.get(2).is_some_and(|s| s == "--attached")).await?,
         "visit" => {
             let sock = dir.join(format!("{}.sock", std::process::id()));
             if sock.exists() {
@@ -73,7 +77,7 @@ async fn main() -> Result<()> {
             let _ = bound.send(sock.clone());
             println!(
                 "{}",
-                serde_json::json!({"socket": sock, "members": session.assignments()})
+                json!({"socket": sock, "members": session.assignments()})
             );
             loop {
                 let (stream, _) = listener.accept().await?;
@@ -83,4 +87,18 @@ async fn main() -> Result<()> {
         _ => anyhow::bail!("unknown command"),
     }
     Ok(())
+}
+async fn serve(dir: &Path, attached: bool) -> Result<()> {
+    let socket = dir.join("node.sock");
+    let bound = attached.then(remove_bound_socket_on_parent_exit);
+    let node = Node::open(dir).await?;
+    if socket.exists() {
+        fs::remove_file(&socket)?;
+    }
+    let listener = UnixListener::bind(&socket)?;
+    if let Some(bound) = bound {
+        let _ = bound.send(socket.clone());
+        println!("{}", json!({"socket": socket}));
+    }
+    local::serve(node, listener, Access::Operator).await
 }

@@ -1,4 +1,5 @@
 pub mod direct;
+pub mod local;
 mod owners;
 pub use owners::{Change, Changes, Node};
 
