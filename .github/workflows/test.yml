@@ -16,6 +16,8 @@ jobs:
         run: |
           cargo +stable test --locked --workspace
           cargo +stable build --locked --bin post
+      - name: Check that interrupted startup releases the journal
+        run: python3 lab/startup.py
       - name: Test Go with post
         working-directory: go
         run: |
