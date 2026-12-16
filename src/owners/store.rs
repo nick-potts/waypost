@@ -1,4 +1,4 @@
-use super::{Change, Changes, Inner, Node};
+use super::{Change, Changes, Inner, Node, connections::newest};
 use anyhow::{Context, Result, ensure};
 use iroh::EndpointId;
 use rusqlite::{Connection as Db, OptionalExtension, Row};
@@ -265,21 +265,30 @@ impl Node {
             .optional()?
             .filter(|c| !c.deleted))
     }
-    /// Read one key from each current owner, including self. None means unknown.
+    /// Read one key from each current owner, including self, as (pin, newest
+    /// caught-up subscription, observation). A None observation means unknown.
     /// A tombstone is an explicit withdrawal. Cached values can be stale.
+    /// The subscription is a node-local ID of the newest owner stream that
+    /// has delivered everything the owner had when it last went idle. It never
+    /// proves the owner is reachable or entitled to anything, and this node
+    /// has none.
     /// Pass None initially and after restarting. Pass the last node-local revision
-    /// to wait. Any write or peer edit can wake this call. A jump means updates
-    /// coalesced. Always replace the whole view, including the endpoint pins.
+    /// to wait. Any write, peer edit or change of newest subscription can wake
+    /// this call. A jump means updates coalesced. Always replace the whole view.
     pub async fn watch_key(
         &self,
         topic: &str,
         key: &str,
         after: Option<u64>,
-    ) -> Result<(u64, BTreeMap<String, (EndpointId, Option<Change>)>)> {
+    ) -> Result<(
+        u64,
+        BTreeMap<String, (EndpointId, Option<u64>, Option<Change>)>,
+    )> {
         let mut updates = self.0.updates.subscribe();
         updates.wait_for(|rev| Some(*rev) != after).await?;
         let peers = self.0.members.borrow();
         let store = self.0.store.lock().unwrap();
+        let live = self.0.live.borrow();
         let mut q = store.db.prepare_cached(
             "SELECT topic,key,seq,value FROM entries WHERE owner=?1 AND topic=?2 AND key=?3",
         )?;
@@ -292,7 +301,7 @@ impl Node {
             let change = q
                 .query_row((self.0.owner_key(name, id), topic, key), |r| row(r, name))
                 .optional()?;
-            view.insert(name.clone(), (id, change));
+            view.insert(name.clone(), (id, newest(&live, name), change));
         }
         Ok((*updates.borrow(), view))
     }
@@ -480,7 +489,7 @@ mod tests {
         node.set_peers(Peers::new())?;
         node.set_peers(peers)?;
         let (_, view) = node.watch_key("t", "k", None).await?;
-        assert_eq!(view["b"], (pin.0, None));
+        assert_eq!(view["b"], (pin.0, None, None));
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }

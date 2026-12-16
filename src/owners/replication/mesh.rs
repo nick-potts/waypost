@@ -154,8 +154,9 @@ struct LiveEntry<'a> {
 impl Drop for LiveEntry<'_> {
     fn drop(&mut self) {
         if let Some(n) = self.weak.upgrade() {
-            n.live
-                .send_if_modified(|live| connections::unlist_peer(live, self.name, self.id));
+            n.edit_live(self.name, |live| {
+                connections::unlist_peer(live, self.name, self.id)
+            });
         }
     }
 }
@@ -238,7 +239,7 @@ async fn receive(
                 n.tracks(link) && roster.get(name).is_some_and(|m| m.0 == id),
                 "removed"
             );
-            n.live.send_if_modified(|live| {
+            n.edit_live(name, |live| {
                 connections::list_peer(
                     live,
                     name,

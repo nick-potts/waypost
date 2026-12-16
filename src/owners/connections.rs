@@ -24,6 +24,21 @@ pub(super) fn latest<T>(links: &BTreeMap<u64, T>) -> Option<&T> {
     links.values().next_back()
 }
 
+pub(super) fn newest<T>(live: &Subscriptions<T>, name: &str) -> Option<u64> {
+    live.get(name)?.keys().next_back().copied()
+}
+
+// Returns the edit's result and whether the owner's newest subscription moved.
+fn relist<T, R>(
+    live: &mut Subscriptions<T>,
+    name: &str,
+    edit: impl FnOnce(&mut Subscriptions<T>) -> R,
+) -> (R, bool) {
+    let before = newest(live, name);
+    let out = edit(live);
+    (out, newest(live, name) != before)
+}
+
 pub(super) fn list_peer<T>(live: &mut Subscriptions<T>, name: &str, id: u64, link: T) -> bool {
     let links = live.entry(name.into()).or_default();
     let first = links.is_empty();
@@ -75,6 +90,18 @@ impl Drop for TrackedLink {
 }
 
 impl Inner {
+    // Holding the live lock while bumping the revision keeps `watch_key`'s
+    // snapshot atomic.
+    pub(super) fn edit_live(&self, name: &str, edit: impl FnOnce(&mut Subscriptions) -> bool) {
+        self.live.send_if_modified(|live| {
+            let (notify, moved) = relist(live, name, edit);
+            if moved {
+                self.updates.send_modify(|rev| *rev += 1);
+            }
+            notify
+        });
+    }
+
     pub(super) fn tracks(&self, link: &Connection) -> bool {
         self.connections
             .lock()
@@ -520,6 +547,118 @@ mod follower {
                 let trace = check.discovery(property).map(|p| p.into_actions());
                 eprintln!("{model:?} {property} {trace:?}");
                 assert_eq!(trace.is_some(), expected);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod wake {
+    use super::*;
+    use stateright::{Checker, Model, Property};
+
+    #[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
+    struct State {
+        live: Subscriptions<()>,
+        opened: u64,
+        rev: u8,
+        read: Option<(u8, Option<u64>)>,
+        quiet_late_close: bool,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Event {
+        CatchUp,
+        Close(u64),
+        Read,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Wake {
+        Correct,
+        PeerListOnly,
+        Never,
+    }
+
+    impl Model for Wake {
+        type State = State;
+        type Action = Event;
+
+        fn init_states(&self) -> Vec<State> {
+            vec![State::default()]
+        }
+
+        fn actions(&self, s: &State, out: &mut Vec<Event>) {
+            if s.opened < 3 {
+                out.push(Event::CatchUp);
+            }
+            if let Some(links) = s.live.get("b") {
+                out.extend(links.keys().map(|&id| Event::Close(id)));
+            }
+            out.push(Event::Read);
+        }
+
+        fn next_state(&self, state: &State, event: Event) -> Option<State> {
+            let mut s = state.clone();
+            let (notify, moved) = match event {
+                Event::Read => {
+                    s.read = Some((s.rev, newest(&s.live, "b")));
+                    return Some(s);
+                }
+                Event::CatchUp => {
+                    s.opened += 1;
+                    relist(&mut s.live, "b", |live| list_peer(live, "b", s.opened, ()))
+                }
+                Event::Close(id) => relist(&mut s.live, "b", |live| unlist_peer(live, "b", id)),
+            };
+            let bump = match self {
+                Self::Correct => moved,
+                Self::PeerListOnly => notify,
+                Self::Never => false,
+            };
+            s.rev += u8::from(bump);
+            s.quiet_late_close |= matches!(event, Event::Close(_)) && !bump;
+            Some(s)
+        }
+
+        // Stateright 0.31 keeps the last counterexample while any property is
+        // pending, so only the correct model checks the reachability property.
+        fn properties(&self) -> Vec<Property<Self>> {
+            let mut out = vec![Property::<Self>::always(
+                "current revision names the newest",
+                |_, s| {
+                    s.read
+                        .is_none_or(|(rev, seen)| rev != s.rev || seen == newest(&s.live, "b"))
+                },
+            )];
+            if *self == Self::Correct {
+                out.push(Property::<Self>::sometimes(
+                    "late close stays quiet",
+                    |_, s| s.quiet_late_close,
+                ));
+            }
+            out
+        }
+    }
+
+    #[test]
+    fn newest_subscription_wakes_watchers() {
+        use Event::*;
+        for (model, stale) in [
+            (Wake::Correct, None),
+            (Wake::PeerListOnly, Some(vec![CatchUp, Read, CatchUp])),
+            (Wake::Never, Some(vec![Read, CatchUp])),
+        ] {
+            let check = model.checker().threads(1).spawn_bfs().join();
+            let trace = |p| check.discovery(p).map(|p| p.into_actions());
+            let found = trace("current revision names the newest");
+            eprintln!(
+                "{model:?} unique={} stale={found:?}",
+                check.unique_state_count()
+            );
+            assert_eq!(found, stale);
+            if model == Wake::Correct {
+                assert!(trace("late close stays quiet").is_some());
             }
         }
     }
