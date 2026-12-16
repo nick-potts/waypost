@@ -307,8 +307,15 @@ node.set("inventory", "self", "[]")?;
 router.shutdown().await?;
 ```
 
-Call `set_peers` whenever membership changes. See the
-[working test](tests/attached.rs).
+Call `set_peers` whenever membership changes. An attached node drops
+cached observations on withdrawal, key replacement and cold start.
+Your application is responsible for closing its own streams on withdrawal.
+
+Use `Node::attach_key(dir, "a", endpoint, "inventory", "self")` for one
+observation per owner. It refuses other topics and keys on both publish
+and receive, including unrelated local entries at startup. A missing
+observation in `watch_key` is unknown. A connection alone cannot prove
+that a service is ready. See the [working test](tests/attached.rs).
 
 ## When things go wrong
 

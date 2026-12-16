@@ -130,9 +130,30 @@ impl Node {
     /// Use the application's endpoint. Register `node.protocol()` on
     /// `waypost::ALPN` and let the application shut down its own router.
     pub fn attach(dir: &Path, name: &str, ep: Endpoint) -> Result<Self> {
-        let store = Store::open(dir, name, ep.id())?;
+        Self::attach_scoped(dir, name, ep, None)
+    }
+
+    /// Limit every owner, including this node, to a single observation.
+    /// This bounds both the key count and retained values per peer.
+    pub fn attach_key(
+        dir: &Path,
+        name: &str,
+        ep: Endpoint,
+        topic: &str,
+        key: &str,
+    ) -> Result<Self> {
+        Self::attach_scoped(dir, name, ep, Some((topic.into(), key.into())))
+    }
+
+    fn attach_scoped(
+        dir: &Path,
+        name: &str,
+        ep: Endpoint,
+        scope: Option<(String, String)>,
+    ) -> Result<Self> {
+        let mut store = Store::open(dir, name, ep.id())?;
         // We cannot know which pins the host withdrew while we were stopped.
-        store.clear_peers(ep.id())?;
+        store.attach(ep.id(), scope)?;
         Self::new(store, name, ep, None)
     }
 

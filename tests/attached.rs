@@ -79,7 +79,11 @@ async fn replacing_a_pin_closes_pending_and_live_links() -> Result<()> {
         let host = endpoint().await?;
         let peer = endpoint().await?;
         let dir = std::env::temp_dir().join(host.id().to_string());
-        let node = Node::attach(&dir, "host", host.clone())?;
+        let original = Node::attach(&dir, "host", host.clone())?;
+        original.set("public", "item", "saved")?;
+        drop(original);
+        assert!(Node::attach_key(&dir, "host", host.clone(), "other", "item").is_err());
+        let node = Node::attach_key(&dir, "host", host.clone(), "public", "item")?;
         let router = Router::builder(host.clone())
             .accept(ALPN, node.protocol())
             .spawn();

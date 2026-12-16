@@ -337,7 +337,7 @@ mod tests {
                 .bind()
                 .await?;
             let dir = std::env::temp_dir().join(format!("overlap-{}", a.id()));
-            let node = Node::attach(&dir, "a", a.clone())?;
+            let node = Node::attach_key(&dir, "a", a.clone(), "probe", "k")?;
             let router = Router::builder(a.clone())
                 .accept(ALPN, node.protocol())
                 .spawn();
@@ -372,12 +372,16 @@ mod tests {
                 .unwrap()
                 .conn
                 .clone();
+            let mut unrelated = delayed.clone();
+            unrelated.key = "extra".into();
+            assert!(node.0.apply_remote(&withdrawn_link, &unrelated).is_err());
+            assert!(node.set("other", "k", "extra").is_err());
             old.close(0u8.into(), b"done");
             node.set_peers(crate::owners::Peers::new())?;
             assert!(node.rtts().is_empty());
             node.set_peers(peers)?;
             assert!(node.0.apply_remote(&withdrawn_link, &delayed).is_err());
-            node.set("local", "k", "after")?;
+            node.set("probe", "k", "after")?;
             assert!(read.read_exact(&mut [0; 4]).await.is_err());
             new.closed().await;
             let fresh = b.connect(target, ALPN).await?;

@@ -11,12 +11,23 @@ use std::{
 
 pub(super) struct Store {
     db: Db,
+    scope: Option<(String, String)>,
     _lock: File,
     // Local arrival order across all owners, so a watcher needs one cursor.
     arrived: u64,
 }
 
 impl Store {
+    fn check_key(&self, change: &Change) -> Result<()> {
+        ensure!(
+            self.scope
+                .as_ref()
+                .is_none_or(|(topic, key)| change.topic == *topic && change.key == *key),
+            "unexpected observation"
+        );
+        Ok(())
+    }
+
     pub(super) fn open(dir: &Path, name: &str, id: EndpointId) -> Result<Self> {
         std::fs::create_dir_all(dir)?;
         let lock = File::options()
@@ -66,11 +77,21 @@ impl Store {
         Ok(Self {
             db,
             _lock: lock,
+            scope: None,
             arrived,
         })
     }
 
-    pub(super) fn clear_peers(&self, id: EndpointId) -> Result<()> {
+    pub(super) fn attach(&mut self, id: EndpointId, scope: Option<(String, String)>) -> Result<()> {
+        if let Some((topic, key)) = &scope {
+            let mismatch: bool = self.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM entries WHERE owner=? AND (topic!=? OR key!=?))",
+                (id.to_string(), topic, key),
+                |r| r.get(0),
+            )?;
+            ensure!(!mismatch, "unrelated observations in owner directory");
+        }
+        self.scope = scope;
         self.db
             .execute("DELETE FROM entries WHERE owner != ?", [id.to_string()])?;
         Ok(())
@@ -127,6 +148,7 @@ impl Inner {
             "removed"
         );
         let mut store = self.store.lock().unwrap();
+        store.check_key(change)?;
         let arrived = store.arrived + 1;
         if save(
             &store.db,
@@ -206,6 +228,7 @@ impl Node {
                 deleted: value.is_none(),
                 value: value.unwrap_or_default(),
             };
+            store.check_key(&c)?;
             c.check_size()?;
             arrived += 1;
             save(&tx, &owner, &c, arrived)?;
