@@ -78,6 +78,7 @@ struct Inner {
     store: Mutex<Store>,
     members: watch::Sender<Peers>,
     connections: Mutex<BTreeMap<usize, Connection>>,
+    followers: Mutex<BTreeMap<String, tokio::task::AbortHandle>>,
     next_subscription: AtomicU64,
     live: watch::Sender<connections::Subscriptions>,
     updates: watch::Sender<u64>,
@@ -86,6 +87,9 @@ struct Inner {
 
 impl Drop for Inner {
     fn drop(&mut self) {
+        for task in self.followers.get_mut().unwrap().values() {
+            task.abort();
+        }
         for conn in self.connections.get_mut().unwrap().values() {
             conn.close(0u8.into(), b"owner stopped");
         }
@@ -126,7 +130,10 @@ impl Node {
     /// Use the application's endpoint. Register `node.protocol()` on
     /// `waypost::ALPN` and let the application shut down its own router.
     pub fn attach(dir: &Path, name: &str, ep: Endpoint) -> Result<Self> {
-        Self::new(Store::open(dir, name, ep.id())?, name, ep, None)
+        let store = Store::open(dir, name, ep.id())?;
+        // We cannot know which pins the host withdrew while we were stopped.
+        store.clear_peers(ep.id())?;
+        Self::new(store, name, ep, None)
     }
 
     fn new(store: Store, name: &str, ep: Endpoint, server: Option<Arc<Server>>) -> Result<Self> {
@@ -137,6 +144,7 @@ impl Node {
             store: Mutex::new(store),
             members: watch::channel(Peers::new()).0,
             connections: Mutex::default(),
+            followers: Mutex::default(),
             next_subscription: AtomicU64::new(0),
             live: watch::channel(BTreeMap::new()).0,
             updates: watch::channel(0).0,
@@ -168,7 +176,9 @@ impl Node {
             peers.values().all(|(id, _)| ids.insert(*id)),
             "duplicate endpoint"
         );
+        let mut followers = self.0.followers.lock().unwrap();
         let mut added = Peers::new();
+        let mut purge = Ok(());
         let changed = self.0.members.send_if_modified(|current| {
             if *current == peers {
                 return false;
@@ -183,6 +193,20 @@ impl Node {
                 .filter(|(name, (id, _))| peers.get(*name).is_some_and(|new| new.0 == *id))
                 .map(|(_, (id, _))| *id)
                 .collect();
+            followers.retain(|name, task| {
+                let keep = current.get(name) == peers.get(name);
+                if !keep {
+                    task.abort();
+                }
+                keep
+            });
+            if current.len() != retained.len() {
+                let owners = current
+                    .iter()
+                    .filter(|(_, (id, _))| !retained.contains(id))
+                    .map(|(name, (id, _))| self.0.owner_key(name, *id));
+                purge = self.0.store.lock().unwrap().discard(owners);
+            }
             self.0.connections.lock().unwrap().retain(|_, conn| {
                 let keep = retained.contains(&conn.remote_id());
                 if !keep {
@@ -206,8 +230,11 @@ impl Node {
         if !changed {
             return Ok(());
         }
-        replication::follow(self, added);
-        Ok(())
+        for (name, (id, addr)) in added {
+            let task = replication::follow_peer(self, name.clone(), id, addr);
+            followers.insert(name, task);
+        }
+        purge
     }
     /// The operator's assignment for every admitted machine, including self.
     /// Pass zero to read immediately, or the last revision to wait for a change.

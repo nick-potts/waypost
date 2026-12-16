@@ -150,8 +150,12 @@ async fn watch_replaces_pins_and_replays_the_last_offline_write() -> Result<()> 
         let (rev, view) = reader.watch_key("app", "state", Some(rev)).await?;
         assert_eq!(view["owner"], (b.0, Some(fresh)));
         reader.set_peers(BTreeMap::new())?;
+        new.set_peers(BTreeMap::new())?;
         let last = publish(new, "last")?.remove(0);
         reader.set_peers(peers(*b))?;
+        let (_, offline) = reader.watch_key("app", "state", None).await?;
+        assert_eq!(offline["owner"], (b.0, None));
+        new.set_peers(BTreeMap::from([("reader".into(), *r)]))?;
         reader.next("owner", "app", 1).await?;
         let (next, view) = reader.watch_key("app", "state", Some(rev)).await?;
         assert!(next > rev + 1);

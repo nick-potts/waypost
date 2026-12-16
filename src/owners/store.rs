@@ -70,6 +70,20 @@ impl Store {
         })
     }
 
+    pub(super) fn clear_peers(&self, id: EndpointId) -> Result<()> {
+        self.db
+            .execute("DELETE FROM entries WHERE owner != ?", [id.to_string()])?;
+        Ok(())
+    }
+
+    pub(super) fn discard(&mut self, owners: impl Iterator<Item = String>) -> Result<()> {
+        let tx = self.db.transaction()?;
+        for owner in owners {
+            tx.execute("DELETE FROM entries WHERE owner=?", [owner])?;
+        }
+        Ok(tx.commit()?)
+    }
+
     // The transport sends one owner's entries in version order, so the
     // recipient needs one cursor per owner.
     pub(super) fn after(&self, id: EndpointId, owner: &str, after: u64) -> Result<Option<Change>> {

@@ -1,5 +1,5 @@
 use crate::direct::Server;
-use crate::owners::{Change, Inner, MAX, Node, Peers, connections, current};
+use crate::owners::{Change, Inner, MAX, Node, connections, current};
 use anyhow::{Context, Result, ensure};
 use iroh::{
     EndpointId,
@@ -13,12 +13,6 @@ use std::{
 
 pub(in crate::owners) const SUBSCRIBE: u8 = 3;
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
-
-pub(in crate::owners) fn follow(node: &Node, added: Peers) {
-    for (name, (id, addr)) in added {
-        follow_peer(node, name, id, addr);
-    }
-}
 
 #[derive(PartialEq)]
 enum Dial {
@@ -64,57 +58,56 @@ fn claim_dial(live: &connections::Subscriptions, name: &str, id: EndpointId) -> 
     }
 }
 
-fn follow_peer(node: &Node, name: String, id: EndpointId, addr: SocketAddr) {
+pub(in crate::owners) fn follow_peer(
+    node: &Node,
+    name: String,
+    id: EndpointId,
+    addr: SocketAddr,
+) -> tokio::task::AbortHandle {
     let backup = id < node.0.ep.id();
     let mut live = node.0.live.subscribe();
-    let mut roster = node.0.members.subscribe();
     let weak = Arc::downgrade(&node.0);
     let ep = node.0.ep.clone();
     let entry = (id, addr);
     tokio::spawn(async move {
-        let follow = async {
-            if backup {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-            let first = Duration::from_millis(if backup { 600 } else { 300 });
-            let mut delay = first;
-            loop {
-                let dial = loop {
-                    let state = claim_dial(&live.borrow_and_update(), &name, id);
-                    if state != Dial::Wait {
-                        break state;
-                    }
-                    delay = first;
-                    if live.changed().await.is_err() {
-                        return;
-                    }
-                };
-                let result = match connections::dial(&weak, &ep, id, addr).await {
-                    Ok(conn) => {
-                        delay = first;
-                        subscribe(&weak, &name, entry, conn, dial).await
-                    }
-                    Err(err) => {
-                        delay = (delay * 2).min(MAX_BACKOFF);
-                        Err(err)
-                    }
-                };
-                if let Err(err) = result
-                    && std::env::var_os("WAYPOST_DEBUG").is_some()
-                {
-                    eprintln!("lost observation stream from {name} ({addr}): {err:#}");
-                }
-                tokio::select! {
-                    _ = tokio::time::sleep(delay) => {}
-                    _ = live.wait_for(|p| p.contains_key(&name)) => {}
-                }
-            }
-        };
-        tokio::select! {
-            _ = roster.wait_for(|m| m.get(&name) != Some(&entry)) => {}
-            _ = follow => {}
+        if backup {
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-    });
+        let first = Duration::from_millis(if backup { 600 } else { 300 });
+        let mut delay = first;
+        loop {
+            let dial = loop {
+                let state = claim_dial(&live.borrow_and_update(), &name, id);
+                if state != Dial::Wait {
+                    break state;
+                }
+                delay = first;
+                if live.changed().await.is_err() {
+                    return;
+                }
+            };
+            let result = match connections::dial(&weak, &ep, id, addr).await {
+                Ok(conn) => {
+                    delay = first;
+                    subscribe(&weak, &name, entry, conn, dial).await
+                }
+                Err(err) => {
+                    delay = (delay * 2).min(MAX_BACKOFF);
+                    Err(err)
+                }
+            };
+            if let Err(err) = result
+                && std::env::var_os("WAYPOST_DEBUG").is_some()
+            {
+                eprintln!("lost observation stream from {name} ({addr}): {err:#}");
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                _ = live.wait_for(|p| p.contains_key(&name)) => {}
+            }
+        }
+    })
+    .abort_handle()
 }
 
 pub(in crate::owners) async fn sync(
@@ -169,6 +162,13 @@ impl Drop for LiveEntry<'_> {
 
 async fn send(weak: &Weak<Inner>, mut tx: SendStream, mut seq: u64) -> Result<()> {
     let mut updates = current(weak)?.local.subscribe();
+    {
+        let n = current(weak)?;
+        ensure!(
+            seq <= n.store.lock().unwrap().cursor(&n.ep.id().to_string())?,
+            "owner journal behind peer"
+        );
+    }
     loop {
         updates.borrow_and_update();
         let row = {
@@ -386,7 +386,8 @@ mod tests {
             fresh_tx.write_all(&[0; 12]).await?;
             let mut cursor = [0; 8];
             fresh_rx.read_exact(&mut cursor).await?;
-            assert_eq!(u64::from_be_bytes(cursor), 1);
+            // This is a new admission, even though both pins are identical.
+            assert_eq!(u64::from_be_bytes(cursor), 0);
             fresh_tx.write_all(&size).await?;
             fresh_tx.write_all(&frame).await?;
             assert_eq!(node.next("b", "probe", 1).await?, delayed);
