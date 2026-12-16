@@ -437,3 +437,51 @@ fn save(db: &Db, owner: &str, c: &Change, arrived: u64) -> Result<bool> {
         ))?
         > 0)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::owners::Peers;
+    use iroh::{Endpoint, SecretKey, endpoint::presets};
+
+    #[tokio::test]
+    async fn a_failed_purge_leaves_the_pin_for_a_retry() -> Result<()> {
+        let ep = Endpoint::builder(presets::Minimal)
+            .clear_ip_transports()
+            .bind_addr("127.0.0.1:0")?
+            .bind()
+            .await?;
+        let dir = std::env::temp_dir().join(format!("purge-{}", ep.id()));
+        let node = Node::attach_key(&dir, "a", ep, "t", "k")?;
+        let pin = (SecretKey::generate().public(), "127.0.0.1:1".parse()?);
+        let peers = Peers::from([("b".into(), pin)]);
+        node.set_peers(peers.clone())?;
+        let cached = Change {
+            owner: "b".into(),
+            topic: "t".into(),
+            key: "k".into(),
+            version: 1,
+            value: "old".into(),
+            deleted: false,
+        };
+        let db = |read_only: bool| {
+            let store = node.0.store.lock().unwrap();
+            store.db.pragma_update(None, "query_only", read_only)
+        };
+        save(
+            &node.0.store.lock().unwrap().db,
+            &node.0.owner_key("b", pin.0),
+            &cached,
+            1,
+        )?;
+        db(true)?;
+        assert!(node.set_peers(Peers::new()).is_err());
+        db(false)?;
+        node.set_peers(Peers::new())?;
+        node.set_peers(peers)?;
+        let (_, view) = node.watch_key("t", "k", None).await?;
+        assert_eq!(view["b"], (pin.0, None));
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+}

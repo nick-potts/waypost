@@ -214,6 +214,18 @@ impl Node {
                 .filter(|(name, (id, _))| peers.get(*name).is_some_and(|new| new.0 == *id))
                 .map(|(_, (id, _))| *id)
                 .collect();
+            // Purge first. A failed purge must leave the old pins in place, or
+            // a retry would see no change and re-adding a pin would revive them.
+            if current.len() != retained.len() {
+                let owners = current
+                    .iter()
+                    .filter(|(_, (id, _))| !retained.contains(id))
+                    .map(|(name, (id, _))| self.0.owner_key(name, *id));
+                purge = self.0.store.lock().unwrap().discard(owners);
+                if purge.is_err() {
+                    return false;
+                }
+            }
             followers.retain(|name, task| {
                 let keep = current.get(name) == peers.get(name);
                 if !keep {
@@ -221,13 +233,6 @@ impl Node {
                 }
                 keep
             });
-            if current.len() != retained.len() {
-                let owners = current
-                    .iter()
-                    .filter(|(_, (id, _))| !retained.contains(id))
-                    .map(|(name, (id, _))| self.0.owner_key(name, *id));
-                purge = self.0.store.lock().unwrap().discard(owners);
-            }
             self.0.connections.lock().unwrap().retain(|_, conn| {
                 let keep = retained.contains(&conn.remote_id());
                 if !keep {
@@ -249,13 +254,13 @@ impl Node {
             true
         });
         if !changed {
-            return Ok(());
+            return purge;
         }
         for (name, (id, addr)) in added {
             let task = replication::follow_peer(self, name.clone(), id, addr);
             followers.insert(name, task);
         }
-        purge
+        Ok(())
     }
     /// The operator's assignment for every admitted machine, including self.
     /// Pass zero to read immediately, or the last revision to wait for a change.
