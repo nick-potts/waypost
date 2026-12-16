@@ -13,7 +13,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     net::SocketAddr,
     path::Path,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, Weak, atomic::AtomicU64},
 };
 use store::Store;
 use tokio::sync::watch;
@@ -34,6 +34,34 @@ pub struct Change {
     pub deleted: bool,
 }
 
+impl Change {
+    fn check_size(&self) -> Result<()> {
+        ensure!(
+            self.owner.len() + self.topic.len() + self.key.len() + self.value.len() <= MAX,
+            "oversize"
+        );
+        let size = serde_json::to_vec(self)?.len();
+        ensure!(size <= MAX, "oversize");
+
+        // Only the sequence can grow on deletion. SQLite stores it as an i64.
+        if !self.deleted && size + i64::MAX.ilog10() as usize > MAX {
+            let deletion = Self {
+                owner: self.owner.clone(),
+                topic: self.topic.clone(),
+                key: self.key.clone(),
+                version: i64::MAX as u64,
+                value: String::new(),
+                deleted: true,
+            };
+            ensure!(
+                serde_json::to_vec(&deletion)?.len() <= MAX,
+                "oversize deletion"
+            );
+        }
+        Ok(())
+    }
+}
+
 /// Entries newer than a cursor. Pass `cursor` and `members` back to wait
 /// for the next batch. Drop entries whose owner left `members`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -49,9 +77,19 @@ struct Inner {
     ep: Endpoint,
     store: Mutex<Store>,
     members: watch::Sender<Peers>,
-    live: watch::Sender<BTreeMap<String, Connection>>,
-    updates: watch::Sender<()>,
+    connections: Mutex<BTreeMap<usize, Connection>>,
+    next_subscription: AtomicU64,
+    live: watch::Sender<connections::Subscriptions>,
+    updates: watch::Sender<u64>,
     local: watch::Sender<()>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        for conn in self.connections.get_mut().unwrap().values() {
+            conn.close(0u8.into(), b"owner stopped");
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -72,9 +110,10 @@ impl Node {
         addr: SocketAddr,
         server: Option<Arc<Server>>,
     ) -> Result<Self> {
+        let store = Store::open(dir, name, key.public())?;
         let relay = server.as_ref().and_then(|s| s.relay());
         let ep = direct::endpoint(key, addr, relay).await?;
-        let node = Self::new(dir, name, ep.clone(), server)?;
+        let node = Self::new(store, name, ep.clone(), server)?;
         let router = Router::builder(ep).accept(ALPN, node.protocol()).spawn();
         let mut stop = node.0.members.subscribe();
         tokio::spawn(async move {
@@ -87,18 +126,20 @@ impl Node {
     /// Use the application's endpoint. Register `node.protocol()` on
     /// `waypost::ALPN` and let the application shut down its own router.
     pub fn attach(dir: &Path, name: &str, ep: Endpoint) -> Result<Self> {
-        Self::new(dir, name, ep, None)
+        Self::new(Store::open(dir, name, ep.id())?, name, ep, None)
     }
 
-    fn new(dir: &Path, name: &str, ep: Endpoint, server: Option<Arc<Server>>) -> Result<Self> {
+    fn new(store: Store, name: &str, ep: Endpoint, server: Option<Arc<Server>>) -> Result<Self> {
         let node = Self(Arc::new(Inner {
             name: name.into(),
             server: server.clone(),
             ep: ep.clone(),
-            store: Mutex::new(Store::open(dir)?),
+            store: Mutex::new(store),
             members: watch::channel(Peers::new()).0,
+            connections: Mutex::default(),
+            next_subscription: AtomicU64::new(0),
             live: watch::channel(BTreeMap::new()).0,
-            updates: watch::channel(()).0,
+            updates: watch::channel(0).0,
             local: watch::channel(()).0,
         }));
         if let Some(s) = server.as_ref() {
@@ -137,18 +178,34 @@ impl Node {
                 .filter(|(name, entry)| current.get(*name) != Some(entry))
                 .map(|(name, entry)| (name.clone(), *entry))
                 .collect();
-            *current = peers.clone();
+            let retained: BTreeSet<_> = current
+                .iter()
+                .filter(|(name, (id, _))| peers.get(*name).is_some_and(|new| new.0 == *id))
+                .map(|(_, (id, _))| *id)
+                .collect();
+            self.0.connections.lock().unwrap().retain(|_, conn| {
+                let keep = retained.contains(&conn.remote_id());
+                if !keep {
+                    conn.close(0u8.into(), b"removed");
+                }
+                keep
+            });
+            self.0.live.send_if_modified(|live| {
+                let before = live.len();
+                live.retain(|name, _| {
+                    current
+                        .get(name)
+                        .is_some_and(|(id, _)| retained.contains(id))
+                });
+                before != live.len()
+            });
+            *current = peers;
+            self.0.updates.send_modify(|rev| *rev += 1);
             true
         });
         if !changed {
             return Ok(());
         }
-        self.0.live.send_if_modified(|live| {
-            let before = live.len();
-            live.retain(|name, conn| peers.get(name).is_some_and(|m| m.0 == conn.remote_id()));
-            before != live.len()
-        });
-        self.0.updates.send_replace(());
         replication::follow(self, added);
         Ok(())
     }

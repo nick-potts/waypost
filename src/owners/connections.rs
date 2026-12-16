@@ -9,41 +9,119 @@ use iroh::{
 use std::{
     collections::BTreeMap,
     net::SocketAddr,
-    sync::{Arc, Weak},
+    sync::{Arc, Weak, atomic::AtomicBool},
     time::Duration,
 };
+
+pub(super) struct OwnerLink {
+    pub conn: Connection,
+    pub recovery_attempted: AtomicBool,
+}
+
+pub(super) type Subscriptions<T = OwnerLink> = BTreeMap<String, BTreeMap<u64, T>>;
+
+pub(super) fn latest<T>(links: &BTreeMap<u64, T>) -> Option<&T> {
+    links.values().next_back()
+}
+
+pub(super) fn list_peer<T>(live: &mut Subscriptions<T>, name: &str, id: u64, link: T) -> bool {
+    let links = live.entry(name.into()).or_default();
+    let first = links.is_empty();
+    links.entry(id).or_insert(link);
+    first
+}
+
+pub(super) fn unlist_peer<T>(live: &mut Subscriptions<T>, name: &str, id: u64) -> bool {
+    let Some(links) = live.get_mut(name) else {
+        return false;
+    };
+    let removed = links.remove(&id).is_some();
+    if links.is_empty() {
+        live.remove(name);
+    }
+    removed
+}
 
 #[derive(Debug)]
 struct Handler(Weak<Inner>);
 
 impl ProtocolHandler for Handler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
-        let peer = conn.remote_id();
-        // Only a standalone member accepts invitations and visits.
-        if !self.0.upgrade().is_some_and(|inner| {
-            inner.server.is_some() || inner.members.borrow().values().any(|(id, _)| *id == peer)
-        }) {
+        if let Ok(guard) = admit_link(&self.0, &conn, None) {
+            serve(self.0.clone(), conn, guard).await;
+        } else {
             conn.close(0u8.into(), b"not a member");
-            return Ok(());
         }
-        serve(self.0.clone(), conn).await;
         Ok(())
     }
 }
 
+pub(super) struct TrackedLink {
+    owner: Weak<Inner>,
+    link: Connection,
+}
+
+impl Drop for TrackedLink {
+    fn drop(&mut self) {
+        self.link.close(0u8.into(), b"closed");
+        if let Some(inner) = self.owner.upgrade() {
+            inner
+                .connections
+                .lock()
+                .unwrap()
+                .remove(&self.link.stable_id());
+        }
+    }
+}
+
+impl Inner {
+    pub(super) fn tracks(&self, link: &Connection) -> bool {
+        self.connections
+            .lock()
+            .unwrap()
+            .contains_key(&link.stable_id())
+    }
+}
+
+pub(super) fn admit_link(
+    weak: &Weak<Inner>,
+    conn: &Connection,
+    expected: Option<(&str, (EndpointId, SocketAddr))>,
+) -> Result<Option<TrackedLink>> {
+    let inner = current(weak)?;
+    let roster = inner.members.borrow();
+    if let Some((name, entry)) = expected {
+        anyhow::ensure!(roster.get(name) == Some(&entry), "removed");
+    } else if !roster.values().any(|(id, _)| *id == conn.remote_id()) {
+        anyhow::ensure!(inner.server.is_some(), "not a member");
+        return Ok(None);
+    }
+    inner
+        .connections
+        .lock()
+        .unwrap()
+        .insert(conn.stable_id(), conn.clone());
+    Ok(Some(TrackedLink {
+        owner: weak.clone(),
+        link: conn.clone(),
+    }))
+}
+
 // Either end of an owner link can open streams on it, such as a directory
 // push from the machine that accepted our dial.
-pub(super) async fn serve(weak: Weak<Inner>, conn: Connection) {
+pub(super) async fn serve(weak: Weak<Inner>, conn: Connection, guard: Option<TrackedLink>) {
     let peer = conn.remote_id();
+    let owner = guard.is_some();
     while let Ok((tx, mut rx)) = conn.accept_bi().await {
         let weak = weak.clone();
         let link = conn.clone();
+
         tokio::spawn(async move {
             let mut op = [0];
             if rx.read_exact(&mut op).await.is_err() {
                 return;
             }
-            if op == [replication::SUBSCRIBE] {
+            if owner && op == [replication::SUBSCRIBE] {
                 let _ = replication::sync(&weak, peer, link, tx, rx).await;
             } else if let Some(server) = weak.upgrade().and_then(|n| n.server.clone()) {
                 let _ = server.handle(op, peer, tx, rx).await;
@@ -69,7 +147,8 @@ impl Node {
             .live
             .borrow()
             .get(name)
-            .cloned()
+            .and_then(latest)
+            .map(|link| link.conn.clone())
             .context("peer is offline")?;
         let (mut tx, rx) = conn.open_bi().await?;
         tx.write_all(&[5]).await?;
@@ -95,7 +174,13 @@ impl Node {
             .borrow()
             .iter()
             .filter_map(|(name, conn)| {
-                let rtt = conn.paths().iter().find(|p| p.is_selected())?.rtt();
+                let rtt = conn.values().rev().find_map(|link| {
+                    link.conn
+                        .paths()
+                        .iter()
+                        .find(|p| p.is_selected())
+                        .map(|p| p.rtt())
+                })?;
                 Some((name.clone(), rtt))
             })
             .collect()
@@ -121,4 +206,321 @@ pub(super) async fn dial(
     .await
     .context("owner dial timed out")??;
     Ok(conn)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use stateright::{Checker, Model, Property};
+
+    #[derive(Debug, Clone, Copy, Hash, Eq, PartialEq, Default)]
+    enum Binding {
+        #[default]
+        Original,
+        Removed,
+        Replaced,
+        Restored,
+    }
+
+    #[derive(Debug, Clone, Hash, Eq, PartialEq, Default)]
+    struct State {
+        live: Subscriptions<usize>,
+        opened: [Option<Binding>; 2],
+        writing: Option<Binding>,
+        stale_commit: bool,
+        batches: [u8; 2],
+        closed: [bool; 2],
+        late: bool,
+        binding: Binding,
+        listed_under: [Option<Binding>; 2],
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Event {
+        Open(usize),
+        BeginWrite(usize),
+        Commit,
+        Batch(usize),
+        Close(usize),
+        Set(Binding),
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Overlap {
+        Correct,
+        LastBatchWins,
+        LiveOnly,
+        UnlockBeforeSave,
+        StaleKey,
+    }
+
+    impl Model for Overlap {
+        type State = State;
+        type Action = Event;
+
+        fn init_states(&self) -> Vec<State> {
+            vec![State::default()]
+        }
+
+        fn actions(&self, s: &State, out: &mut Vec<Event>) {
+            if s.writing.is_some() {
+                out.push(Event::Commit);
+                if *self != Self::UnlockBeforeSave {
+                    return;
+                }
+            }
+            match s.binding {
+                Binding::Original => {
+                    out.extend([Event::Set(Binding::Removed), Event::Set(Binding::Replaced)])
+                }
+                Binding::Removed | Binding::Replaced => out.push(Event::Set(Binding::Restored)),
+                Binding::Restored => (),
+            }
+            for i in 0..2 {
+                if s.opened[i].is_none() {
+                    if matches!(s.binding, Binding::Original | Binding::Restored) {
+                        out.push(Event::Open(i));
+                    }
+                    continue;
+                }
+                if !s.closed[i] && s.writing.is_none() && s.opened[i] == Some(s.binding) {
+                    out.push(Event::BeginWrite(i));
+                }
+                if !s.closed[i] && s.batches[i] < 2 {
+                    out.push(Event::Batch(i));
+                }
+                out.push(Event::Close(i));
+            }
+        }
+
+        fn next_state(&self, state: &State, event: Event) -> Option<State> {
+            let mut s = state.clone();
+            match event {
+                Event::BeginWrite(i) => s.writing = s.opened[i],
+                Event::Commit => s.stale_commit |= s.writing.take() != Some(s.binding),
+                Event::Open(i) => s.opened[i] = Some(s.binding),
+                Event::Set(binding) => {
+                    for i in 0..2 {
+                        if s.opened[i].is_some() && (*self != Self::LiveOnly || s.batches[i] > 0) {
+                            s.closed[i] = true;
+                        }
+                    }
+                    s.binding = binding;
+                    if *self != Self::StaleKey || binding != Binding::Replaced {
+                        s.live.remove("b");
+                    }
+                }
+                Event::Batch(i) => {
+                    if matches!(s.binding, Binding::Removed | Binding::Replaced) {
+                        s.closed[i] = true;
+                        unlist_peer(&mut s.live, "b", i as u64);
+                        return Some(s);
+                    }
+                    s.listed_under[i] = Some(s.binding);
+                    s.late = i == 0 && s.batches[0] > 0 && s.batches[1] > 0 && !s.closed[1];
+                    s.batches[i] += 1;
+                    if *self == Self::LastBatchWins {
+                        s.live.clear();
+                    }
+                    list_peer(&mut s.live, "b", i as u64, i);
+                }
+                Event::Close(i) => {
+                    s.closed[i] = true;
+                    unlist_peer(&mut s.live, "b", i as u64);
+                }
+            }
+            Some(s)
+        }
+
+        fn properties(&self) -> Vec<Property<Self>> {
+            vec![
+                Property::<Self>::always("no stale commit", |_, s| !s.stale_commit),
+                Property::<Self>::always("never list an old link after re-admission", |_, s| {
+                    (0..2).all(|i| {
+                        s.listed_under[i].is_none()
+                            || s.closed[i]
+                            || s.opened[i] == s.listed_under[i]
+                    })
+                }),
+                Property::<Self>::always("latest survivor", |_, s| {
+                    let expected = (0..2)
+                        .rev()
+                        .find(|&i| s.listed_under[i] == Some(s.binding) && !s.closed[i]);
+                    s.live.contains_key("b") == expected.is_some()
+                        && s.live.get("b").and_then(latest).copied() == expected
+                }),
+                Property::<Self>::sometimes("survivor after late FIN", |_, s| {
+                    s.binding == Binding::Original
+                        && s.late
+                        && s.closed[0]
+                        && !s.closed[1]
+                        && s.batches[1] == 1
+                }),
+                Property::<Self>::sometimes("listed after re-admission", |_, s| {
+                    s.binding == Binding::Restored && s.live.contains_key("b")
+                }),
+            ]
+        }
+    }
+
+    #[test]
+    fn subscription_ordering() {
+        for model in [
+            Overlap::Correct,
+            Overlap::LastBatchWins,
+            Overlap::LiveOnly,
+            Overlap::UnlockBeforeSave,
+            Overlap::StaleKey,
+        ] {
+            let check = model.checker().threads(1).spawn_bfs().join();
+            eprintln!(
+                "{model:?} unique={} depth={}",
+                check.unique_state_count(),
+                check.max_depth()
+            );
+            for property in [
+                "no stale commit",
+                "never list an old link after re-admission",
+                "latest survivor",
+                "survivor after late FIN",
+                "listed after re-admission",
+            ] {
+                let trace = check.discovery(property).map(|p| p.into_actions());
+                eprintln!("{property} {trace:?}");
+                assert_eq!(
+                    trace.is_some(),
+                    match property {
+                        "no stale commit" => model == Overlap::UnlockBeforeSave,
+                        "never list an old link after re-admission" => model == Overlap::LiveOnly,
+                        "latest survivor" =>
+                            matches!(model, Overlap::LastBatchWins | Overlap::StaleKey),
+                        _ => true,
+                    }
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod follower {
+    use super::*;
+    use stateright::{Checker, Model, Property};
+
+    const HEALTHY: u64 = 1;
+    const PATHLESS: u64 = 2;
+
+    #[derive(Clone, Debug, Eq, Hash, PartialEq)]
+    struct State {
+        live: Subscriptions<bool>,
+        ready: bool,
+        attempts: u8,
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    enum Event {
+        Batch,
+        HealthyFin,
+        OtherPeerChanged,
+        Follow,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Follower {
+        Correct,
+        NotifyOnlyWhenEmpty,
+        ReplaceOnBatch,
+    }
+
+    impl Model for Follower {
+        type State = State;
+        type Action = Event;
+
+        fn init_states(&self) -> Vec<State> {
+            let mut live = Subscriptions::new();
+            list_peer(&mut live, "b", HEALTHY, false);
+            vec![State {
+                live,
+                ready: true,
+                attempts: 0,
+            }]
+        }
+
+        fn actions(&self, s: &State, out: &mut Vec<Event>) {
+            if s.attempts == 2 {
+                return;
+            }
+            out.extend([Event::Batch, Event::OtherPeerChanged]);
+            if s.live["b"].len() == 2 {
+                out.push(Event::HealthyFin);
+            }
+            if s.ready {
+                out.push(Event::Follow);
+            }
+        }
+
+        fn next_state(&self, state: &State, event: Event) -> Option<State> {
+            let mut s = state.clone();
+            match event {
+                Event::Batch => {
+                    s.ready |= list_peer(&mut s.live, "b", PATHLESS, false);
+                    if *self == Self::ReplaceOnBatch {
+                        s.live.get_mut("b").unwrap().insert(PATHLESS, false);
+                    }
+                }
+                Event::OtherPeerChanged => s.ready = true,
+                Event::HealthyFin => {
+                    let removed = unlist_peer(&mut s.live, "b", HEALTHY);
+                    s.ready |= removed && (*self != Self::NotifyOnlyWhenEmpty || s.live.is_empty());
+                }
+                Event::Follow => {
+                    s.ready = false;
+                    let links = s.live.get_mut("b").unwrap();
+                    if !links.contains_key(&HEALTHY)
+                        && !std::mem::replace(links.get_mut(&PATHLESS).unwrap(), true)
+                    {
+                        s.attempts += 1;
+                        s.ready = true;
+                    }
+                }
+            }
+            Some(s)
+        }
+
+        fn properties(&self) -> Vec<Property<Self>> {
+            vec![
+                Property::<Self>::always("wake for survivor", |_, s| {
+                    if s.live["b"].contains_key(&HEALTHY) {
+                        s.attempts == 0
+                    } else {
+                        s.ready || s.attempts > 0
+                    }
+                }),
+                Property::<Self>::always("at most once", |_, s| s.attempts <= 1),
+                Property::<Self>::sometimes("attempt then sleep", |_, s| {
+                    !s.live["b"].contains_key(&HEALTHY) && s.attempts == 1 && !s.ready
+                }),
+            ]
+        }
+    }
+
+    #[test]
+    fn pathless_survivor() {
+        for model in [
+            Follower::Correct,
+            Follower::NotifyOnlyWhenEmpty,
+            Follower::ReplaceOnBatch,
+        ] {
+            let check = model.checker().threads(1).spawn_bfs().join();
+            for (property, expected) in [
+                ("wake for survivor", model == Follower::NotifyOnlyWhenEmpty),
+                ("at most once", model == Follower::ReplaceOnBatch),
+                ("attempt then sleep", true),
+            ] {
+                let trace = check.discovery(property).map(|p| p.into_actions());
+                eprintln!("{model:?} {property} {trace:?}");
+                assert_eq!(trace.is_some(), expected);
+            }
+        }
+    }
 }

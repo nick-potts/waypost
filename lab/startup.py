@@ -1,5 +1,5 @@
-"""Losing the parent while opening the database must release the endpoint."""
-import errno
+"""An interrupted startup releases the journal and leaves the other listener alone."""
+import fcntl
 import socket
 import sqlite3
 import subprocess
@@ -18,32 +18,37 @@ with tempfile.TemporaryDirectory() as work:
     (owner / "invite").write_text(invite)
     db = sqlite3.connect(owner / "owners.db")
     db.execute("BEGIN EXCLUSIVE")
+    path = owner / "node.sock"
+    listener = socket.socket(socket.AF_UNIX)
+    listener.bind(str(path))
+    listener.listen()
     child = subprocess.Popen([post, "serve", owner, "--attached"], stdin=subprocess.PIPE)
     try:
-        # Interrupt after binding UDP but before the local socket is ready.
         deadline = time.monotonic() + 5
-        while not (owner / "node.sock").exists():
+        while True:
             assert child.poll() is None and time.monotonic() < deadline
             try:
-                with socket.socket(type=socket.SOCK_DGRAM) as probe:
-                    probe.bind(("127.0.0.1", int(addr.split(":")[1])))
-            except OSError as err:
-                if err.errno != errno.EADDRINUSE:
-                    raise
+                with (owner / "owners.lock").open("r+") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except FileNotFoundError:
+                pass
+            except BlockingIOError:
                 break
             time.sleep(.005)
-        else:
-            raise AssertionError("startup was not blocked")
         child.stdin.close()
         assert child.wait(timeout=1) == 0
+        with socket.socket(socket.AF_UNIX) as probe:
+            probe.connect(str(path))
     finally:
         if child.poll() is None:
             child.kill()
             child.wait()
+        listener.close()
         db.close()
     with subprocess.Popen([post, "serve", owner, "--attached"], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE) as restart:
         assert restart.stdout.readline()
         restart.stdin.close()
         assert restart.wait(timeout=2) == 0
-print("Interrupted startup released the endpoint for an immediate restart")
+        assert not path.exists()
+print("Interrupted startup released the journal for an immediate restart")

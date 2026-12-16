@@ -148,3 +148,77 @@ async fn replace_sends_only_what_changed() -> Result<()> {
     })
     .await?
 }
+#[tokio::test]
+async fn one_writer_per_owner_directory() -> Result<()> {
+    let key = SecretKey::generate();
+    let dir = std::env::temp_dir().join(format!("writer-{}", key.public()));
+    let first = Node::bind(&dir, "a", key.clone(), addr()).await?;
+    let owner = first.clone();
+    drop(first);
+    let error = Node::bind(&dir, "a", key.clone(), addr())
+        .await
+        .err()
+        .expect("two writers");
+    assert!(matches!(
+        error.downcast_ref::<std::fs::TryLockError>(),
+        Some(std::fs::TryLockError::WouldBlock)
+    ));
+    drop(owner);
+    for (name, other) in [("b", key.clone()), ("a", SecretKey::generate())] {
+        let error = Node::bind(&dir, name, other, addr())
+            .await
+            .err()
+            .expect("changed owner");
+        assert_eq!(
+            error.downcast::<std::io::Error>()?.kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
+    let owner = Node::bind(&dir, "a", key.clone(), addr()).await?;
+    let saved = owner.set("load", "cpu", "1")?;
+    drop(owner);
+    let reopened = Node::bind(&dir, "a", key, addr()).await?;
+    assert_eq!(reopened.get("a", "load", "cpu")?, Some(saved));
+    drop(reopened);
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_full_frame_must_leave_the_key_withdrawable() -> Result<()> {
+    let identity = SecretKey::generate();
+    let dir = std::env::temp_dir().join(format!("frame-{}", identity.public()));
+    let owner = "a\"";
+    let topic = "jobs\n";
+    let node = Node::bind(&dir, owner, identity.clone(), addr()).await?;
+    let old = node.set(topic, "old", "running")?;
+    let mut deletion = waypost::Change {
+        owner: owner.into(),
+        topic: topic.into(),
+        key: "key\\".into(),
+        version: i64::MAX as u64,
+        deleted: true,
+        value: String::new(),
+    };
+    let padding = (4 << 20) - serde_json::to_vec(&deletion)?.len();
+    deletion.key.push_str(&"x".repeat(padding));
+    let key = deletion.key;
+    // The omission of "old" and the small insert precede the bad key.
+    let bad = BTreeMap::from([
+        ("first".into(), "new".into()),
+        (format!("{key}x"), String::new()),
+    ]);
+    assert!(node.replace(topic, &bad).is_err());
+    let snapshot = node.changes(topic, 0, None).await?;
+    assert_eq!(snapshot.cursor, 1);
+    assert_eq!(snapshot.changes, [old]);
+    drop(node);
+    let node = Node::bind(&dir, owner, identity, addr()).await?;
+    assert_eq!(node.changes(topic, 0, None).await?, snapshot);
+    let saved = node.set(topic, &key, "")?;
+    assert_eq!(saved.version, 2);
+    assert!(node.delete(topic, &key)?.unwrap().deleted);
+    drop(node);
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}

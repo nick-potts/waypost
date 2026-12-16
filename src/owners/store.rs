@@ -1,21 +1,32 @@
-use super::{Change, Changes, Inner, MAX, Node};
+use super::{Change, Changes, Inner, Node};
 use anyhow::{Context, Result, ensure};
 use iroh::EndpointId;
 use rusqlite::{Connection as Db, OptionalExtension, Row};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs::File,
+    os::unix::fs::OpenOptionsExt,
     path::Path,
 };
 
 pub(super) struct Store {
     db: Db,
+    _lock: File,
     // Local arrival order across all owners, so a watcher needs one cursor.
     arrived: u64,
 }
 
 impl Store {
-    pub(super) fn open(dir: &Path) -> Result<Self> {
+    pub(super) fn open(dir: &Path, name: &str, id: EndpointId) -> Result<Self> {
         std::fs::create_dir_all(dir)?;
+        let lock = File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(dir.join("owners.lock"))?;
+        lock.try_lock()
+            .with_context(|| format!("cannot lock owner directory {}", dir.display()))?;
         let db = Db::open(dir.join("owners.db"))?;
         db.execute_batch(
             "PRAGMA journal_mode=WAL;
@@ -28,7 +39,35 @@ impl Store {
         let arrived = db.query_row("SELECT coalesce(max(arrived),0) FROM entries", [], |r| {
             r.get::<_, i64>(0)
         })? as u64;
-        Ok(Self { db, arrived })
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS journal_owner(
+               singleton INTEGER PRIMARY KEY CHECK(singleton=1), name TEXT NOT NULL, endpoint TEXT NOT NULL);",
+        )?;
+        let endpoint = id.to_string();
+        db.execute(
+            "INSERT INTO journal_owner VALUES(1,?,?) ON CONFLICT(singleton) DO NOTHING",
+            (name, &endpoint),
+        )?;
+        let matches: bool = db.query_row(
+            "SELECT name=? AND endpoint=? FROM journal_owner WHERE singleton=1",
+            (name, endpoint),
+            |r| r.get(0),
+        )?;
+        ensure!(
+            matches,
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "owner directory {} belongs to another name or key",
+                    dir.display()
+                )
+            )
+        );
+        Ok(Self {
+            db,
+            _lock: lock,
+            arrived,
+        })
     }
 
     // The transport sends one owner's entries in version order, so the
@@ -42,31 +81,48 @@ impl Store {
                 .optional()?,
         )
     }
-    pub(super) fn cursor(&self, id: EndpointId) -> Result<u64> {
+    pub(super) fn cursor(&self, owner: &str) -> Result<u64> {
         Ok(self.db.query_row(
             "SELECT coalesce(max(seq),0) FROM entries WHERE owner=?",
-            [id.to_string()],
+            [owner],
             |r| Ok(r.get::<_, i64>(0)? as u64),
         )?)
     }
 }
 
 impl Inner {
-    pub(super) fn apply_remote(&self, id: EndpointId, change: &Change) -> Result<()> {
+    // A host can reassign an endpoint to another name. Never relabel a cached
+    // value or resume a different owner's sequence. Preserve standalone keys.
+    pub(super) fn owner_key(&self, name: &str, id: EndpointId) -> String {
+        if self.server.is_some() || id == self.ep.id() {
+            id.to_string()
+        } else {
+            format!("{id}:{name}")
+        }
+    }
+
+    pub(super) fn apply_remote(
+        &self,
+        link: &iroh::endpoint::Connection,
+        change: &Change,
+    ) -> Result<()> {
+        let id = link.remote_id();
+        let roster = self.members.borrow();
         ensure!(
-            self.members
-                .borrow()
-                .get(&change.owner)
-                .is_some_and(|m| m.0 == id),
+            self.tracks(link) && roster.get(&change.owner).is_some_and(|m| m.0 == id),
             "removed"
         );
         let mut store = self.store.lock().unwrap();
         let arrived = store.arrived + 1;
-        if save(&store.db, id, change, arrived)? {
+        if save(
+            &store.db,
+            &self.owner_key(&change.owner, id),
+            change,
+            arrived,
+        )? {
             store.arrived = arrived;
+            self.updates.send_modify(|rev| *rev += 1);
         }
-        drop(store);
-        self.updates.send_replace(());
         Ok(())
     }
 }
@@ -122,7 +178,8 @@ impl Node {
         if edits.is_empty() {
             return Ok(vec![]);
         }
-        let first = store.cursor(id)? + 1;
+        let owner = id.to_string();
+        let first = store.cursor(&owner)? + 1;
         let mut out = Vec::with_capacity(edits.len());
         let tx = store.db.unchecked_transaction()?;
         let mut arrived = store.arrived;
@@ -135,29 +192,30 @@ impl Node {
                 deleted: value.is_none(),
                 value: value.unwrap_or_default(),
             };
-            ensure!(serde_json::to_vec(&c)?.len() <= MAX, "oversize");
+            c.check_size()?;
             arrived += 1;
-            save(&tx, id, &c, arrived)?;
+            save(&tx, &owner, &c, arrived)?;
             out.push(c);
         }
         tx.commit()?;
         store.arrived = arrived;
+        self.0.updates.send_modify(|rev| *rev += 1);
         drop(store);
-        self.0.updates.send_replace(());
         self.0.local.send_replace(());
         Ok(out)
     }
-    fn key_of(&self, owner: &str) -> Result<EndpointId> {
+    fn key_of(&self, owner: &str) -> Result<String> {
         if owner == self.name() {
-            return Ok(self.0.ep.id());
+            return Ok(self.0.ep.id().to_string());
         }
-        Ok(self
+        let id = self
             .0
             .members
             .borrow()
             .get(owner)
             .context("not a member")?
-            .0)
+            .0;
+        Ok(self.0.owner_key(owner, id))
     }
     /// The current value of one entry, if it exists.
     pub fn get(&self, owner: &str, topic: &str, key: &str) -> Result<Option<Change>> {
@@ -166,10 +224,42 @@ impl Node {
         let mut q = store.db.prepare_cached(
             "SELECT topic,key,seq,value FROM entries WHERE owner=?1 AND topic=?2 AND key=?3",
         )?;
-        Ok(q.query_row((id.to_string(), topic, key), |r| row(r, owner))
+        Ok(q.query_row((id, topic, key), |r| row(r, owner))
             .optional()?
             .filter(|c| !c.deleted))
     }
+    /// Read one key from each current owner, including self. None means unknown.
+    /// A tombstone is an explicit withdrawal. Cached values can be stale.
+    /// Pass None initially and after restarting. Pass the last node-local revision
+    /// to wait. Any write or peer edit can wake this call. A jump means updates
+    /// coalesced. Always replace the whole view, including the endpoint pins.
+    pub async fn watch_key(
+        &self,
+        topic: &str,
+        key: &str,
+        after: Option<u64>,
+    ) -> Result<(u64, BTreeMap<String, (EndpointId, Option<Change>)>)> {
+        let mut updates = self.0.updates.subscribe();
+        updates.wait_for(|rev| Some(*rev) != after).await?;
+        let peers = self.0.members.borrow();
+        let store = self.0.store.lock().unwrap();
+        let mut q = store.db.prepare_cached(
+            "SELECT topic,key,seq,value FROM entries WHERE owner=?1 AND topic=?2 AND key=?3",
+        )?;
+        let mut view = BTreeMap::new();
+        for (name, id) in peers
+            .iter()
+            .map(|(name, (id, _))| (name, *id))
+            .chain(std::iter::once((&self.0.name, self.0.ep.id())))
+        {
+            let change = q
+                .query_row((self.0.owner_key(name, id), topic, key), |r| row(r, name))
+                .optional()?;
+            view.insert(name.clone(), (id, change));
+        }
+        Ok((*updates.borrow(), view))
+    }
+
     /// Every entry under `topic` from every member, including this machine.
     /// Pass a zero cursor and no members for a snapshot. Pass the previous
     /// result's cursor and members to wait for anything newer.
@@ -188,7 +278,7 @@ impl Node {
                     .members
                     .borrow()
                     .iter()
-                    .map(|(name, (id, _))| (id.to_string(), name.clone()))
+                    .map(|(name, (id, _))| (self.0.owner_key(name, *id), name.clone()))
                     .collect();
                 owners.insert(self.0.ep.id().to_string(), self.name().into());
                 let members: Vec<String> = {
@@ -257,9 +347,7 @@ impl Node {
                      WHERE owner=?1 AND topic=?2 AND seq>?3 ORDER BY seq LIMIT 1",
                 )?;
                 if let Some(c) = q
-                    .query_row((id.to_string(), topic, i64::try_from(after)?), |r| {
-                        row(r, owner)
-                    })
+                    .query_row((id, topic, i64::try_from(after)?), |r| row(r, owner))
                     .optional()?
                 {
                     return Ok(c);
@@ -294,7 +382,7 @@ fn owned(db: &Db, id: EndpointId, owner: &str, topic: &str) -> Result<BTreeMap<S
     Ok(out)
 }
 // Returns whether the change was newer than what we held.
-fn save(db: &Db, id: EndpointId, c: &Change, arrived: u64) -> Result<bool> {
+fn save(db: &Db, owner: &str, c: &Change, arrived: u64) -> Result<bool> {
     let value = (!c.deleted).then_some(c.value.as_str());
     Ok(db
         .prepare_cached(
@@ -303,7 +391,7 @@ fn save(db: &Db, id: EndpointId, c: &Change, arrived: u64) -> Result<bool> {
              WHERE entries.seq<excluded.seq",
         )?
         .execute((
-            id.to_string(),
+            owner,
             &c.topic,
             &c.key,
             i64::try_from(c.version)?,

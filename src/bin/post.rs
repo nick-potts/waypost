@@ -1,10 +1,14 @@
 #[path = "../local.rs"]
 mod local;
 use anyhow::{Context, Result};
-use std::{path::Path, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use tokio::{
     io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
+    sync::oneshot,
 };
 use waypost::direct::{self, Session};
 async fn open(s: Arc<Session>, stream: UnixStream) -> Result<()> {
@@ -20,14 +24,17 @@ async fn open(s: Arc<Session>, stream: UnixStream) -> Result<()> {
     }
     Ok(())
 }
-// The parent can disappear while Iroh binds or storage opens.
-fn follow_parent(socket: std::path::PathBuf) {
+fn remove_bound_socket_on_parent_exit() -> oneshot::Sender<PathBuf> {
+    let (bound, mut socket) = oneshot::channel::<PathBuf>();
     std::thread::spawn(move || {
         let mut line = String::new();
         let _ = std::io::stdin().read_line(&mut line);
-        let _ = std::fs::remove_file(socket);
+        if let Ok(path) = socket.try_recv() {
+            let _ = std::fs::remove_file(path);
+        }
         std::process::exit(0);
     });
+    bound
 }
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
@@ -60,9 +67,10 @@ async fn main() -> Result<()> {
             if sock.exists() {
                 std::fs::remove_file(&sock)?
             }
-            follow_parent(sock.clone());
+            let bound = remove_bound_socket_on_parent_exit();
             let session = Arc::new(Session::visit(dir, args.get(2).context("entry")?).await?);
             let listener = UnixListener::bind(&sock)?;
+            let _ = bound.send(sock.clone());
             println!(
                 "{}",
                 serde_json::json!({"socket": sock, "members": session.assignments()})

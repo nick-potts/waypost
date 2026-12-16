@@ -108,15 +108,14 @@ async fn handle(n: Node, mut stream: UnixStream) -> Result<()> {
 }
 pub async fn serve(dir: &Path, attached: bool) -> Result<()> {
     let socket = dir.join("node.sock");
-    if attached {
-        super::follow_parent(socket.clone());
-    }
+    let bound = attached.then(super::remove_bound_socket_on_parent_exit);
     let node = Node::open(dir).await?;
     if socket.exists() {
         fs::remove_file(&socket)?;
     }
     let listener = UnixListener::bind(&socket)?;
-    if attached {
+    if let Some(bound) = bound {
+        let _ = bound.send(socket.clone());
         println!("{}", json!({"socket": socket}));
     }
     loop {
