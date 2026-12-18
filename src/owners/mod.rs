@@ -13,7 +13,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     net::SocketAddr,
     path::Path,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, Weak, atomic::AtomicU64},
 };
 use store::Store;
 use tokio::sync::watch;
@@ -34,6 +34,34 @@ pub struct Change {
     pub deleted: bool,
 }
 
+impl Change {
+    fn check_size(&self) -> Result<()> {
+        ensure!(
+            self.owner.len() + self.topic.len() + self.key.len() + self.value.len() <= MAX,
+            "oversize"
+        );
+        let size = serde_json::to_vec(self)?.len();
+        ensure!(size <= MAX, "oversize");
+
+        // Only the sequence can grow on deletion. SQLite stores it as an i64.
+        if !self.deleted && size + i64::MAX.ilog10() as usize > MAX {
+            let deletion = Self {
+                owner: self.owner.clone(),
+                topic: self.topic.clone(),
+                key: self.key.clone(),
+                version: i64::MAX as u64,
+                value: String::new(),
+                deleted: true,
+            };
+            ensure!(
+                serde_json::to_vec(&deletion)?.len() <= MAX,
+                "oversize deletion"
+            );
+        }
+        Ok(())
+    }
+}
+
 /// Entries newer than a cursor. Pass `cursor` and `members` back to wait
 /// for the next batch. Drop entries whose owner left `members`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -49,9 +77,23 @@ struct Inner {
     ep: Endpoint,
     store: Mutex<Store>,
     members: watch::Sender<Peers>,
-    live: watch::Sender<BTreeMap<String, Connection>>,
-    updates: watch::Sender<()>,
+    connections: Mutex<BTreeMap<usize, Connection>>,
+    followers: Mutex<BTreeMap<String, tokio::task::AbortHandle>>,
+    next_subscription: AtomicU64,
+    live: watch::Sender<connections::Subscriptions>,
+    updates: watch::Sender<u64>,
     local: watch::Sender<()>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        for task in self.followers.get_mut().unwrap().values() {
+            task.abort();
+        }
+        for conn in self.connections.get_mut().unwrap().values() {
+            conn.close(0u8.into(), b"owner stopped");
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -72,9 +114,10 @@ impl Node {
         addr: SocketAddr,
         server: Option<Arc<Server>>,
     ) -> Result<Self> {
+        let store = Store::open(dir, name, key.public())?;
         let relay = server.as_ref().and_then(|s| s.relay());
         let ep = direct::endpoint(key, addr, relay).await?;
-        let node = Self::new(dir, name, ep.clone(), server)?;
+        let node = Self::new(store, name, ep.clone(), server)?;
         let router = Router::builder(ep).accept(ALPN, node.protocol()).spawn();
         let mut stop = node.0.members.subscribe();
         tokio::spawn(async move {
@@ -87,18 +130,45 @@ impl Node {
     /// Use the application's endpoint. Register `node.protocol()` on
     /// `waypost::ALPN` and let the application shut down its own router.
     pub fn attach(dir: &Path, name: &str, ep: Endpoint) -> Result<Self> {
-        Self::new(dir, name, ep, None)
+        Self::attach_scoped(dir, name, ep, None)
     }
 
-    fn new(dir: &Path, name: &str, ep: Endpoint, server: Option<Arc<Server>>) -> Result<Self> {
+    /// Limit every owner, including this node, to a single observation.
+    /// This bounds both the key count and retained values per peer.
+    pub fn attach_key(
+        dir: &Path,
+        name: &str,
+        ep: Endpoint,
+        topic: &str,
+        key: &str,
+    ) -> Result<Self> {
+        Self::attach_scoped(dir, name, ep, Some((topic.into(), key.into())))
+    }
+
+    fn attach_scoped(
+        dir: &Path,
+        name: &str,
+        ep: Endpoint,
+        scope: Option<(String, String)>,
+    ) -> Result<Self> {
+        let mut store = Store::open(dir, name, ep.id())?;
+        // We cannot know which pins the host withdrew while we were stopped.
+        store.attach(ep.id(), scope)?;
+        Self::new(store, name, ep, None)
+    }
+
+    fn new(store: Store, name: &str, ep: Endpoint, server: Option<Arc<Server>>) -> Result<Self> {
         let node = Self(Arc::new(Inner {
             name: name.into(),
             server: server.clone(),
             ep: ep.clone(),
-            store: Mutex::new(Store::open(dir)?),
+            store: Mutex::new(store),
             members: watch::channel(Peers::new()).0,
+            connections: Mutex::default(),
+            followers: Mutex::default(),
+            next_subscription: AtomicU64::new(0),
             live: watch::channel(BTreeMap::new()).0,
-            updates: watch::channel(()).0,
+            updates: watch::channel(0).0,
             local: watch::channel(()).0,
         }));
         if let Some(s) = server.as_ref() {
@@ -127,7 +197,9 @@ impl Node {
             peers.values().all(|(id, _)| ids.insert(*id)),
             "duplicate endpoint"
         );
+        let mut followers = self.0.followers.lock().unwrap();
         let mut added = Peers::new();
+        let mut purge = Ok(());
         let changed = self.0.members.send_if_modified(|current| {
             if *current == peers {
                 return false;
@@ -137,19 +209,57 @@ impl Node {
                 .filter(|(name, entry)| current.get(*name) != Some(entry))
                 .map(|(name, entry)| (name.clone(), *entry))
                 .collect();
-            *current = peers.clone();
+            let retained: BTreeSet<_> = current
+                .iter()
+                .filter(|(name, (id, _))| peers.get(*name).is_some_and(|new| new.0 == *id))
+                .map(|(_, (id, _))| *id)
+                .collect();
+            // Purge first. A failed purge must leave the old pins in place, or
+            // a retry would see no change and re-adding a pin would revive them.
+            if current.len() != retained.len() {
+                let owners = current
+                    .iter()
+                    .filter(|(_, (id, _))| !retained.contains(id))
+                    .map(|(name, (id, _))| self.0.owner_key(name, *id));
+                purge = self.0.store.lock().unwrap().discard(owners);
+                if purge.is_err() {
+                    return false;
+                }
+            }
+            followers.retain(|name, task| {
+                let keep = current.get(name) == peers.get(name);
+                if !keep {
+                    task.abort();
+                }
+                keep
+            });
+            self.0.connections.lock().unwrap().retain(|_, conn| {
+                let keep = retained.contains(&conn.remote_id());
+                if !keep {
+                    conn.close(0u8.into(), b"removed");
+                }
+                keep
+            });
+            self.0.live.send_if_modified(|live| {
+                let before = live.len();
+                live.retain(|name, _| {
+                    current
+                        .get(name)
+                        .is_some_and(|(id, _)| retained.contains(id))
+                });
+                before != live.len()
+            });
+            *current = peers;
+            self.0.updates.send_modify(|rev| *rev += 1);
             true
         });
         if !changed {
-            return Ok(());
+            return purge;
         }
-        self.0.live.send_if_modified(|live| {
-            let before = live.len();
-            live.retain(|name, conn| peers.get(name).is_some_and(|m| m.0 == conn.remote_id()));
-            before != live.len()
-        });
-        self.0.updates.send_replace(());
-        replication::follow(self, added);
+        for (name, (id, addr)) in added {
+            let task = replication::follow_peer(self, name.clone(), id, addr);
+            followers.insert(name, task);
+        }
         Ok(())
     }
     /// The operator's assignment for every admitted machine, including self.
