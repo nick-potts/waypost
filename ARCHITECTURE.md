@@ -16,8 +16,8 @@ Losing the entry affects only calls to that machine after introduction.
 The client opens a fresh link on a later call once Iroh notices a closure.
 There is no replay of failed work.
 
-The [Rust implementation](src/direct.rs) uses one ALPN. A stream begins
-with one byte for directory exchange or application traffic, or an owner subscription. Application streams
+The [Rust implementation](src/direct/mod.rs) uses one ALPN. A stream begins
+with [one byte](src/wire.rs) for directory exchange or application traffic, or an owner subscription. Application streams
 carry arbitrary bytes under QUIC flow control. A directory request can
 carry a newer signed list. The recipient returns its current list after
 checking membership. A higher revision prevents replay of a removed
@@ -35,10 +35,10 @@ visitor streams can outlive a directory edit.
 ## Owner replication
 
 [Membership](src/owners/mod.rs) passes new and changed peers to
-[replication](src/owners/replication/mod.rs). The
-[connection handler](src/owners/connections.rs) routes incoming owner
-subscriptions there too. The [full mesh](src/owners/replication/mesh.rs)
-decides when to dial, retry, and exchange changes. An application stream
+[replication](src/owners/replication.rs), a full mesh that decides when
+to dial, retry, and exchange changes, and that answers incoming owner
+subscriptions. [Link admission](src/owners/connections.rs) decides which
+connections count as a pinned peer. An application stream
 reuses a link once the owner signals that it has caught up.
 
 The [store](src/owners/store.rs) tracks two orders. Each authenticated

@@ -1,6 +1,9 @@
 use anyhow::Result;
-use iroh::SecretKey;
-use std::{collections::BTreeMap, net::UdpSocket, time::Duration};
+use iroh::{
+    Endpoint, EndpointAddr, SecretKey,
+    endpoint::{BeforeConnectOutcome, EndpointHooks, presets},
+};
+use std::{collections::BTreeMap, net::UdpSocket, sync::Mutex, time::Duration};
 use waypost::Node;
 
 fn addr() -> std::net::SocketAddr {
@@ -127,16 +130,10 @@ async fn replace_sends_only_what_changed() -> Result<()> {
         let members = seen.members.clone();
         let joined = b.changes("containers", cursor, Some(&members)).await?;
         assert_eq!(joined.members, ["a", "b", "c"]);
-        let snapshot = c.changes("containers", 0, None).await?;
-        let mut current = snapshot.changes;
-        while current.is_empty() {
-            current = c.changes("containers", 0, None).await?.changes;
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        while current.len() < 2 {
-            current = c.changes("containers", 0, None).await?.changes;
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        // Entries travel in version order, so the last one brings the rest.
+        let last = second.iter().map(|c| c.version).max().unwrap();
+        c.next("a", "containers", last - 1).await?;
+        let current = c.changes("containers", 0, None).await?.changes;
         let current: Vec<_> = current
             .iter()
             .map(|c| (c.key.as_str(), c.value.as_str()))
@@ -219,6 +216,43 @@ async fn a_full_frame_must_leave_the_key_withdrawable() -> Result<()> {
     assert_eq!(saved.version, 2);
     assert!(node.delete(topic, &key)?.unwrap().deleted);
     drop(node);
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+// A dial in flight must not keep a dropped node's directory locked.
+#[tokio::test]
+async fn dropping_a_node_during_a_dial_releases_its_directory() -> Result<()> {
+    #[derive(Debug)]
+    struct DialStarted(Mutex<Option<tokio::sync::oneshot::Sender<()>>>);
+    impl EndpointHooks for DialStarted {
+        async fn before_connect(&self, _: &EndpointAddr, alpn: &[u8]) -> BeforeConnectOutcome {
+            if alpn == waypost::ALPN
+                && let Some(started) = self.0.lock().unwrap().take()
+            {
+                let _ = started.send(());
+            }
+            BeforeConnectOutcome::Accept
+        }
+    }
+    let (started, dialling) = tokio::sync::oneshot::channel();
+    let key = SecretKey::generate();
+    let ep = Endpoint::builder(presets::Minimal)
+        .secret_key(key.clone())
+        .hooks(DialStarted(Mutex::new(Some(started))))
+        .clear_ip_transports()
+        .bind_addr("127.0.0.1:0")?
+        .bind()
+        .await?;
+    // Nothing answers here, so the dial stays in flight until it times out.
+    let silent = UdpSocket::bind("127.0.0.1:0")?;
+    let dir = std::env::temp_dir().join(format!("drop-dial-{}", key.public()));
+    let node = Node::attach(&dir, "a", ep.clone())?;
+    let peer = (SecretKey::generate().public(), silent.local_addr()?);
+    node.set_peers(BTreeMap::from([("b".into(), peer)]))?;
+    tokio::time::timeout(Duration::from_secs(2), dialling).await??;
+    drop(node);
+    drop(Node::attach(&dir, "a", ep)?);
     std::fs::remove_dir_all(dir)?;
     Ok(())
 }

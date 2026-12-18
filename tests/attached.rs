@@ -1,10 +1,16 @@
+mod support;
+
 use anyhow::Result;
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId, SecretKey,
-    endpoint::{Connection, RecvStream, SendStream, presets},
+    Endpoint, EndpointId, SecretKey,
+    endpoint::Connection,
     protocol::{AcceptError, ProtocolHandler, Router},
 };
-use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
+use std::{collections::BTreeMap, time::Duration};
+use support::{
+    cut_frame, endpoint, endpoint_with, finish, frame, pin, receive, reply, request, route,
+    scratch, subscribe, target,
+};
 use waypost::{ALPN, Change, Node};
 
 type Owned = (EndpointId, Option<u64>, Option<Change>);
@@ -30,32 +36,25 @@ impl ProtocolHandler for Echo {
 #[tokio::test]
 async fn one_endpoint_can_serve_an_application_beside_owner_updates() -> Result<()> {
     tokio::time::timeout(Duration::from_secs(12), async {
-        let dir = std::env::temp_dir().join(format!("shared-{}", SecretKey::generate().public()));
+        let dir = scratch("shared");
         let mut peers = Vec::new();
         for name in ["a", "b"] {
-            let ep = Endpoint::builder(presets::Minimal)
-                .clear_ip_transports()
-                .bind_addr("127.0.0.1:0")?
-                .bind()
-                .await?;
-            let addr: SocketAddr = ep.bound_sockets()[0];
+            let ep = endpoint().await?;
             let node = Node::attach(&dir.join(name), name, ep.clone())?;
             let router = Router::builder(ep.clone())
                 .accept(ALPN, node.protocol())
                 .accept(b"echo/1", Echo)
                 .spawn();
-            peers.push((ep, addr, node, router));
+            peers.push((ep, node, router));
         }
-        let [(a, aa, owner, _), (b, ab, reader, _)] = peers.as_slice() else {
+        let [(a, owner, _), (b, reader, _)] = peers.as_slice() else {
             unreachable!()
         };
-        owner.set_peers(BTreeMap::from([("b".into(), (b.id(), *ab))]))?;
-        reader.set_peers(BTreeMap::from([("a".into(), (a.id(), *aa))]))?;
+        owner.set_peers(BTreeMap::from([("b".into(), pin(b))]))?;
+        reader.set_peers(BTreeMap::from([("a".into(), pin(a))]))?;
         owner.set("app", "state", "ready")?;
         assert_eq!(reader.next("a", "app", 0).await?.value, "ready");
-        let echo = b
-            .connect(EndpointAddr::new(a.id()).with_ip_addr(*aa), b"echo/1")
-            .await?;
+        let echo = b.connect(target(a), b"echo/1").await?;
         let (mut tx, mut rx) = echo.open_bi().await?;
         reader.set("reply", "state", "done")?;
         assert_eq!(owner.next("b", "reply", 0).await?.value, "done");
@@ -63,7 +62,7 @@ async fn one_endpoint_can_serve_an_application_beside_owner_updates() -> Result<
         tx.write_all(b"ping").await?;
         tx.finish()?;
         assert_eq!(rx.read_to_end(4).await?, b"ping");
-        for (_, _, _, router) in peers {
+        for (_, _, router) in peers {
             router.shutdown().await?;
         }
         std::fs::remove_dir_all(dir)?;
@@ -75,36 +74,25 @@ async fn one_endpoint_can_serve_an_application_beside_owner_updates() -> Result<
 #[tokio::test]
 async fn replacing_a_pin_closes_pending_and_live_links() -> Result<()> {
     tokio::time::timeout(Duration::from_secs(8), async {
-        let endpoint = || {
-            Endpoint::builder(presets::Minimal)
-                .clear_ip_transports()
-                .bind_addr("127.0.0.1:0")
-                .unwrap()
-                .bind()
-        };
         let host = endpoint().await?;
         let peer = endpoint().await?;
-        let dir = std::env::temp_dir().join(host.id().to_string());
+        let dir = scratch("pins");
         let original = Node::attach(&dir, "host", host.clone())?;
         original.set("public", "item", "saved")?;
         drop(original);
         assert!(Node::attach_key(&dir, "host", host.clone(), "other", "item").is_err());
         let node = Node::attach_key(&dir, "host", host.clone(), "public", "item")?;
-        let router = Router::builder(host.clone())
-            .accept(ALPN, node.protocol())
-            .spawn();
+        let router = route(&host, &node);
         let roster = |id| BTreeMap::from([("peer".into(), (id, peer.bound_sockets()[0]))]);
         node.set_peers(roster(peer.id()))?;
-        let target = EndpointAddr::new(host.id()).with_ip_addr(host.bound_sockets()[0]);
         let mut held = Vec::new();
         for ready in [true, true, false] {
-            let link = peer.connect(target.clone(), ALPN).await?;
-            let (mut tx, mut rx) = link.open_bi().await?;
-            tx.write_all(&[3]).await?;
-            rx.read_exact(&mut [0; 8]).await?;
+            let link = peer.connect(target(&host), ALPN).await?;
+            let (mut tx, mut rx, _) = request(&link).await?;
             if ready {
-                tx.write_all(&[0; 12]).await?;
-                rx.read_exact(&mut [0; 4]).await?;
+                reply(&mut tx).await?;
+                frame(&mut tx, None).await?;
+                assert_eq!(receive(&mut rx).await?.value, "saved");
             }
             held.push((link, tx, rx));
         }
@@ -125,18 +113,13 @@ async fn replacing_a_pin_closes_pending_and_live_links() -> Result<()> {
 #[tokio::test]
 async fn watch_replaces_pins_and_replays_the_last_offline_write() -> Result<()> {
     tokio::time::timeout(Duration::from_secs(12), async {
-        let dir = std::env::temp_dir().join(format!("watch-{}", SecretKey::generate().public()));
+        let dir = scratch("watch");
         let mut nodes = Vec::new();
         for (i, name) in ["reader", "owner", "owner"].into_iter().enumerate() {
-            let ep = Endpoint::builder(presets::Minimal)
-                .clear_ip_transports()
-                .bind_addr("127.0.0.1:0")?
-                .bind()
-                .await?;
+            let ep = endpoint().await?;
             let node = Node::attach(&dir.join(i.to_string()), name, ep.clone())?;
-            let pin = (ep.id(), ep.bound_sockets()[0]);
-            let router = Router::builder(ep).accept(ALPN, node.protocol()).spawn();
-            nodes.push((node, pin, router));
+            let router = route(&ep, &node);
+            nodes.push((node, pin(&ep), router));
         }
         let [(reader, r, _), (old, a, _), (new, b, _)] = nodes.as_slice() else {
             unreachable!()
@@ -188,46 +171,6 @@ async fn watch_replaces_pins_and_replays_the_last_offline_write() -> Result<()> 
     .await?
 }
 
-async fn bind(key: SecretKey) -> Result<Endpoint> {
-    Ok(Endpoint::builder(presets::Minimal)
-        .secret_key(key)
-        .clear_ip_transports()
-        .bind_addr("127.0.0.1:0")?
-        .bind()
-        .await?)
-}
-
-// Act as the owner's side of one subscription. Returns the reader's cursor.
-async fn subscribe(
-    owner: &Endpoint,
-    reader: &Endpoint,
-) -> Result<(Connection, SendStream, RecvStream, u64)> {
-    let target = EndpointAddr::new(reader.id()).with_ip_addr(reader.bound_sockets()[0]);
-    let conn = owner.connect(target, ALPN).await?;
-    let (mut tx, mut rx) = conn.open_bi().await?;
-    tx.write_all(&[3]).await?;
-    let mut cursor = [0; 8];
-    rx.read_exact(&mut cursor).await?;
-    tx.write_all(&[0; 8]).await?;
-    Ok((conn, tx, rx, u64::from_be_bytes(cursor)))
-}
-
-async fn frame(tx: &mut SendStream, change: Option<&Change>) -> Result<()> {
-    let bytes = change
-        .map(serde_json::to_vec)
-        .transpose()?
-        .unwrap_or_default();
-    tx.write_all(&(bytes.len() as u32).to_be_bytes()).await?;
-    tx.write_all(&bytes).await?;
-    Ok(())
-}
-
-// End one subscription and wait until the reader has dropped it.
-async fn finish(mut tx: SendStream, mut rx: RecvStream) {
-    tx.finish().unwrap();
-    let _ = rx.read_to_end(1 << 10).await;
-}
-
 async fn until(
     node: &Node,
     mut rev: Option<u64>,
@@ -253,14 +196,12 @@ async fn quiet(node: &Node, rev: u64) -> bool {
 async fn watch_names_the_newest_caught_up_subscription() -> Result<()> {
     tokio::time::timeout(Duration::from_secs(12), async {
         let key = SecretKey::generate();
-        let mut ep = bind(key.clone()).await?;
-        let owner = bind(SecretKey::generate()).await?;
-        let dir = std::env::temp_dir().join(format!("links-{}", ep.id()));
+        let mut ep = endpoint_with(key.clone()).await?;
+        let owner = endpoint().await?;
+        let dir = scratch("links");
         let start = |ep: &Endpoint| -> Result<(Node, Router)> {
             let node = Node::attach_key(&dir, "reader", ep.clone(), "app", "state")?;
-            let router = Router::builder(ep.clone())
-                .accept(ALPN, node.protocol())
-                .spawn();
+            let router = route(ep, &node);
             Ok((node, router))
         };
         let (mut reader, mut router) = start(&ep)?;
@@ -285,9 +226,7 @@ async fn watch_names_the_newest_caught_up_subscription() -> Result<()> {
         let (conn, mut tx, _rx, cursor) = subscribe(&owner, &ep).await?;
         assert_eq!(cursor, 0);
         frame(&mut tx, Some(&v(1))).await?;
-        let partial = serde_json::to_vec(&v(2))?;
-        tx.write_all(&(partial.len() as u32).to_be_bytes()).await?;
-        tx.write_all(&partial[..partial.len() - 1]).await?;
+        cut_frame(&mut tx, &v(2)).await?;
         let (rev, cut) = until(&reader, Some(rev), |o| o.2.is_some()).await?;
         assert_eq!(cut, (owner.id(), None, Some(v(1))));
         conn.close(0u8.into(), b"cut");
@@ -356,7 +295,7 @@ async fn watch_names_the_newest_caught_up_subscription() -> Result<()> {
         c4.close(0u8.into(), b"restart");
         router.shutdown().await?;
         drop(reader);
-        ep = bind(key).await?;
+        ep = endpoint_with(key).await?;
         (reader, router) = start(&ep)?;
         reader.set_peers(peers)?;
         let (rev, view) = reader.watch_key("app", "state", None).await?;

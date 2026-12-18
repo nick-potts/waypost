@@ -5,11 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"os"
 	"os/exec"
 )
 
-func post(ctx context.Context, args ...string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, "post", args...)
+func post(ctx context.Context, input io.Reader, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, binary, args...)
+	cmd.Stdin = input
 	data, err := cmd.Output()
 	if e, ok := err.(*exec.ExitError); ok {
 		return nil, fmt.Errorf("post %s: %s", args[0], bytes.TrimSpace(e.Stderr))
@@ -19,14 +22,14 @@ func post(ctx context.Context, args ...string) ([]byte, error) {
 
 // Key creates a private identity if needed and returns its public key.
 func Key(ctx context.Context, dir string) (string, error) {
-	b, err := post(ctx, "key", dir)
+	b, err := post(ctx, nil, "key", dir)
 	return string(b), err
 }
 
 // Admit signs the new directory and returns a public invitation for the machine.
 // An optional public assignment is signed by the operator and travels with membership.
 func Admit(ctx context.Context, dir, name, key, addr string, assignment ...string) ([]byte, error) {
-	return post(ctx, append([]string{"admit", dir, name, key, addr, "machine"}, assignment...)...)
+	return post(ctx, nil, append([]string{"admit", dir, name, key, addr, "machine"}, assignment...)...)
 }
 
 // Assign updates the public assignments of existing machines in one signed
@@ -36,22 +39,19 @@ func Assign(ctx context.Context, dir string, updates map[string]string) error {
 	if err != nil {
 		return err
 	}
-	cmd := exec.CommandContext(ctx, "post", "assign", dir)
-	cmd.Stdin = bytes.NewReader(data)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("post assign: %w: %s", err, bytes.TrimSpace(out))
-	}
-	return nil
+	_, err = post(ctx, bytes.NewReader(data), "assign", dir)
+	return err
 }
 
 // Remove signs a replacement directory. Visit a survivor to distribute it.
 func Remove(ctx context.Context, dir, name string) ([]byte, error) {
-	return post(ctx, "remove", dir, name)
+	return post(ctx, nil, "remove", dir, name)
 }
 
 // Serve runs the local endpoint until cancellation or a process error.
+// The endpoint's own errors go to this process's stderr.
 func Serve(ctx context.Context, dir string, ready func() error) error {
-	child, err := start(ctx, "serve", dir)
+	child, err := spawn(ctx, os.Stderr, new(struct{}), "serve", dir, "--attached")
 	if err != nil {
 		return err
 	}
@@ -70,11 +70,11 @@ func Serve(ctx context.Context, dir string, ready func() error) error {
 
 // Share admits a reader. Only the application's read socket is exposed.
 func Share(ctx context.Context, dir, name, key string) ([]byte, error) {
-	return post(ctx, "admit", dir, name, key, "127.0.0.1:0", "reader")
+	return post(ctx, nil, "admit", dir, name, key, "127.0.0.1:0", "reader")
 }
 
 // Reader returns the public key in the signed directory, or "" if absent.
 func Reader(ctx context.Context, dir, name string) (string, error) {
-	b, err := post(ctx, "reader", dir, name)
+	b, err := post(ctx, nil, "reader", dir, name)
 	return string(b), err
 }

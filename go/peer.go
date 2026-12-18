@@ -22,18 +22,25 @@ type PeerConn struct {
 	Revision   uint64
 }
 
-func readPeer(c *net.UnixConn) (*PeerConn, error) {
-	r := bufio.NewReader(c)
-	p := &PeerConn{Conn: stream{c, r}}
-	header, err := r.ReadBytes('\n')
+// readPeer takes the line post puts first on a peer stream: the identity
+// of the other end, or the reason there is no stream.
+func readPeer(c stream) (*PeerConn, error) {
+	header := struct {
+		*PeerConn
+		Error string
+	}{PeerConn: &PeerConn{Conn: c}}
+	p := header.PeerConn
+	line, err := c.reader.ReadBytes('\n')
 	if err == nil {
-		err = json.Unmarshal(header, p)
+		err = json.Unmarshal(line, &header)
+	}
+	if err == nil && header.Error != "" {
+		err = errors.New(header.Error)
 	}
 	if err == nil && (p.Name == "" || p.Revision == 0) {
 		err = errors.New("missing peer identity")
 	}
 	if err != nil {
-		c.Close()
 		return nil, err
 	}
 	return p, nil
@@ -44,20 +51,12 @@ func (n *Node) DialPeer(ctx context.Context, name string) (*PeerConn, error) {
 	if name == "" || strings.ContainsAny(name, "\r\n") {
 		return nil, errors.New("invalid peer name")
 	}
-	c, err := new(net.Dialer).DialContext(ctx, "unix", n.socket)
-	if err != nil {
-		return nil, err
-	}
-	stop := context.AfterFunc(ctx, func() { c.Close() })
 	var p *PeerConn
-	if _, err = fmt.Fprintln(c, "peer", name); err == nil {
-		p, err = readPeer(c.(*net.UnixConn))
-	}
-	if !stop() {
-		err = ctx.Err()
-	}
+	_, err := handshake(ctx, n.socket, "peer "+name, func(c stream) (err error) {
+		p, err = readPeer(c)
+		return
+	})
 	if err != nil {
-		c.Close()
 		return nil, fmt.Errorf("dial peer %q: %w", name, err)
 	}
 	return p, nil
@@ -100,5 +99,10 @@ func (l *PeerListener) AcceptPeer() (*PeerConn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return readPeer(c)
+	p, err := readPeer(stream{c, bufio.NewReader(c)})
+	if err != nil {
+		c.Close()
+		return nil, err
+	}
+	return p, nil
 }
