@@ -1,12 +1,22 @@
+//! The machine's `node.sock`. A connection sends one JSON request line and
+//! reads one `{"result"}` or `{"error"}` line; closing early cancels a wait.
+//! A first line of `peer NAME` instead turns the connection into a stream to
+//! that machine, or gets one `{"error"}` line if there is none.
+//! go/node.go and go/peer.go are the other end.
+use crate::{Parent, listen};
 use anyhow::Result;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{fs, path::Path};
+use std::path::Path;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::{UnixListener, UnixStream},
+    net::UnixStream,
 };
 use waypost::Node;
+
+// The longest request line. A `replace` can carry several values, each
+// limited separately by the library.
+const REQUEST: u64 = 8 << 20;
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase")]
@@ -86,7 +96,7 @@ async fn answer(n: Node, line: &[u8]) -> Result<Value> {
 }
 async fn handle(n: Node, mut stream: UnixStream) -> Result<()> {
     let mut line = vec![];
-    BufReader::new((&mut stream).take(8 << 20))
+    BufReader::new((&mut stream).take(REQUEST))
         .read_until(b'\n', &mut line)
         .await?;
     if let Some(name) = line.strip_prefix(b"peer ") {
@@ -106,17 +116,14 @@ async fn handle(n: Node, mut stream: UnixStream) -> Result<()> {
     stream.write_all(format!("{reply}\n").as_bytes()).await?;
     Ok(())
 }
-pub async fn serve(dir: &Path, attached: bool) -> Result<()> {
-    let socket = dir.join("node.sock");
-    let bound = attached.then(super::remove_bound_socket_on_parent_exit);
+pub async fn serve(dir: &Path, parent: Option<Parent>) -> Result<()> {
+    // The open node holds this directory's lock, so a socket left here
+    // belongs to no running node.
     let node = Node::open(dir).await?;
-    if socket.exists() {
-        fs::remove_file(&socket)?;
-    }
-    let listener = UnixListener::bind(&socket)?;
-    if let Some(bound) = bound {
-        let _ = bound.send(socket.clone());
-        println!("{}", json!({"socket": socket}));
+    let socket = dir.join("node.sock");
+    let listener = listen(&socket)?;
+    if let Some(parent) = parent {
+        parent.ready(&socket, json!({}));
     }
     loop {
         let (stream, _) = listener.accept().await?;

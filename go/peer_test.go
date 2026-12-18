@@ -6,16 +6,13 @@ import (
 	"io"
 	"net"
 	"os"
-	"os/exec"
-	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
 
 func TestPeerStreams(t *testing.T) {
-	if _, err := exec.LookPath("post"); err != nil {
-		t.Skip("put post on PATH")
-	}
+	requirePost(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	check := func(err error) {
@@ -24,23 +21,17 @@ func TestPeerStreams(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	admin, a, b := t.TempDir(), t.TempDir(), t.TempDir()
+	admin, a, b := tempDir(t), tempDir(t), tempDir(t)
 	_, err := Key(ctx, admin)
 	check(err)
 	admitLocal(t, ctx, admin, a, "a", "first")
 	admitLocal(t, ctx, admin, b, "b", "second")
-	reader, err := Key(ctx, t.TempDir())
+	reader, err := Key(ctx, tempDir(t))
 	check(err)
 	invite, err := Share(ctx, admin, "hub", reader)
 	check(err)
-	boot := func(dir string) *Node {
-		check(os.WriteFile(filepath.Join(dir, "invite"), invite, 0600))
-		child, err := start(ctx, "serve", dir)
-		check(err)
-		t.Cleanup(func() { child.Close() })
-		return Open(filepath.Join(dir, "node.sock"))
-	}
-	one, two := boot(a), boot(b)
+	_, one := boot(t, ctx, a, invite)
+	_, two := boot(t, ctx, b, invite)
 	listener, err := two.ListenPeers()
 	check(err)
 	defer listener.Close()
@@ -53,9 +44,12 @@ func TestPeerStreams(t *testing.T) {
 			t.Fatal(peers)
 		}
 	}
+	// post says why there is no stream, instead of just closing.
 	if c, err := one.DialPeer(ctx, "hub"); err == nil {
 		c.Close()
 		t.Fatal("reader accepted as a machine")
+	} else if !strings.Contains(err.Error(), "peer is offline") {
+		t.Fatal(err)
 	}
 	if err := Assign(ctx, a, map[string]string{"a": "other"}); err == nil {
 		t.Fatal("ordinary machine changed an assignment")

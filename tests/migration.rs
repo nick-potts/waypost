@@ -64,6 +64,8 @@ async fn run(case: Case) -> Result<()> {
     let early = case == Case::Early;
     let (refuse, mut rejected) = tokio::sync::mpsc::unbounded_channel();
     let mut keys = [SecretKey::generate(), SecretKey::generate()];
+    // The lower ID dials first, so `a` is the client, and `b` holds back
+    // long enough for a's link to arrive before it would dial.
     keys.sort_by_key(|key| key.public());
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let mut eps = Vec::new();
